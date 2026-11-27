@@ -19,7 +19,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-GOTOOLCHAIN=go1.27.0 CGO_ENABLED=0 go build -trimpath -o "$binary" ./cmd/bucketmux
+GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0 go build -trimpath -o "$binary" ./cmd/bucketmux
 (
   cd "$work_dir"
   CONFIG_PATH="$repo_root/test/performance/config.yaml" \

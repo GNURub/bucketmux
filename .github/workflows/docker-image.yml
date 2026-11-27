@@ -21,9 +21,9 @@ permissions:
   contents: read
 
 env:
-  GO_VERSION: "1.27.0"
+  GO_VERSION: "1.27.4"
   NODE_VERSION: "24.20.0"
-  GOLANGCI_LINT_VERSION: "v2.13.1"
+  GOLANGCI_LINT_VERSION: "v2.15.0"
   REGISTRY: ghcr.io
 
 jobs:
@@ -67,7 +67,7 @@ jobs:
 
       - name: Run staticcheck
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@2026.2.1
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
           staticcheck ./...
 
       - name: Run golangci-lint
