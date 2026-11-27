@@ -452,7 +452,7 @@ func (h *Handler) createProviderFromForm(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) deleteProviderFromForm(w http.ResponseWriter, r *http.Request, id string) {
-	if err := h.svc.Store.DeleteProvider(r.Context(), id); err != nil {
+	if err := h.svc.DeleteProvider(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrProviderInUse) {
 			if wantsJSON(r) {
 				writeProblem(w, http.StatusConflict, "provider-in-use", err.Error())
@@ -565,7 +565,7 @@ func (h *Handler) providerByID(w http.ResponseWriter, r *http.Request, id string
 		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
 		return
 	}
-	if err := h.svc.Store.DeleteProvider(r.Context(), id); err != nil {
+	if err := h.svc.DeleteProvider(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrProviderInUse) {
 			writeProblem(w, http.StatusConflict, "provider-in-use", err.Error())
 			return

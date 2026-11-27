@@ -150,6 +150,7 @@ func TestTrashGenerationsAreIndependent(t *testing.T) {
 	if err := svc.PurgeTrashObject(t.Context(), trash[1].ID); err != nil {
 		t.Fatal(err)
 	}
+	drainCleanups(t, svc)
 	assertContent(t, svc, "images", "k", "live-content")
 	if err := svc.DeleteObject(t.Context(), "images", "k"); err != nil {
 		t.Fatal(err)
@@ -157,6 +158,7 @@ func TestTrashGenerationsAreIndependent(t *testing.T) {
 	if _, err := svc.RestoreTrashObject(t.Context(), trash[0].ID); err != nil {
 		t.Fatal(err)
 	}
+	drainCleanups(t, svc)
 	assertContent(t, svc, "images", "k", "second!")
 	files := providerFiles(t, dataDir, "local")
 	slices.Sort(files)
@@ -395,6 +397,7 @@ func TestSuspendingVersioningPreservesStoredVersions(t *testing.T) {
 	if err := svc.DeleteObject(t.Context(), "images", "k"); err != nil {
 		t.Fatal(err)
 	}
+	drainCleanups(t, svc)
 	// As in S3, the suspended writes and the delete replaced the "null" version.
 	if _, _, err := svc.GetObjectVersion(t.Context(), "images", "k", "null"); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("GetObjectVersion(null) error = %v, want ErrNotFound", err)

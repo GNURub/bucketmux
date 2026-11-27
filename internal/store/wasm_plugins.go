@@ -94,7 +94,7 @@ func (s *Store) ListWASMPlugins(ctx context.Context, enabledOnly bool) ([]domain
 }
 
 func (s *Store) DeleteWASMPlugin(ctx context.Context, id string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

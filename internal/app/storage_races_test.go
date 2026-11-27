@@ -16,12 +16,13 @@ import (
 	"github.com/gnurub/bucketmux/internal/config"
 	"github.com/gnurub/bucketmux/internal/domain"
 	"github.com/gnurub/bucketmux/internal/provider"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 // raceAdapter is a local adapter that runs one-shot hooks to interleave work.
 type raceAdapter struct {
 	*provider.LocalAdapter
-	onDelete, beforePut, afterList func()
+	beforePut, afterList func()
 }
 
 func fire(hook *func()) {
@@ -29,12 +30,6 @@ func fire(hook *func()) {
 		*hook = nil
 		run()
 	}
-}
-
-func (a *raceAdapter) Delete(ctx context.Context, account domain.ProviderAccount, object domain.ObjectRecord) error {
-	err := a.LocalAdapter.Delete(ctx, account, object)
-	fire(&a.onDelete)
-	return err
 }
 
 func (a *raceAdapter) Put(ctx context.Context, account domain.ProviderAccount, input domain.PutObjectInput, body io.Reader) (domain.StoredObject, error) {
@@ -63,7 +58,7 @@ func newRaceService(t *testing.T, buckets ...config.BucketConfig) (*Service, str
 func TestLifecycleKeepsAnObjectOverwrittenAfterListing(t *testing.T) {
 	for name, versioned := range map[string]bool{"unversioned": false, "versioned": true} {
 		t.Run(name, func(t *testing.T) {
-			svc, dataDir, adapter := newRaceService(t, config.BucketConfig{Name: "images", VersioningEnabled: &versioned, LifecycleRules: []config.LifecycleRuleConfig{{ID: "r", ExpireAfterDays: 1, Enabled: true}}})
+			svc, dataDir, _ := newRaceService(t, config.BucketConfig{Name: "images", VersioningEnabled: &versioned, LifecycleRules: []config.LifecycleRuleConfig{{ID: "r", ExpireAfterDays: 1, Enabled: true}}})
 			putString(t, svc, "images", "a", "old-a")
 			putString(t, svc, "images", "b", "old-b")
 			execSQL(t, dataDir, `UPDATE objects SET updated_at = '2000-01-01T00:00:00Z'`)
@@ -80,7 +75,13 @@ func TestLifecycleKeepsAnObjectOverwrittenAfterListing(t *testing.T) {
 				assertContent(t, svc, "images", "b", "FRESH")
 				return
 			}
-			adapter.onDelete = overwrite
+			// After the expiry of "a" committed, "b" is still to be deleted.
+			svc.afterObjectChange = func(change store.ObjectChange) {
+				if change.Key == "a" {
+					svc.afterObjectChange = nil
+					overwrite()
+				}
+			}
 			result, err := svc.RunLifecycleOnce(t.Context(), now)
 			if err != nil || result.ExpiredObjects != 1 || result.Failures != 0 {
 				t.Errorf("result=%+v err=%v, want one expiry and no failure", result, err)
@@ -151,6 +152,7 @@ func TestLegacyBlobSharedThroughEndpointAliasIsKept(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	drainCleanups(t, svc)
 	assertContent(t, svc, "videos", "photo", "legacy")
 	if has("/rb/alone") {
 		t.Error("an unshared legacy blob was not reclaimed")
@@ -159,6 +161,7 @@ func TestLegacyBlobSharedThroughEndpointAliasIsKept(t *testing.T) {
 	if err := svc.DeleteObject(t.Context(), "videos", "photo"); err != nil {
 		t.Fatal(err)
 	}
+	drainCleanups(t, svc)
 	if has("/rb/photo") {
 		t.Error("the blob outlived its last reference")
 	}
@@ -193,12 +196,21 @@ func putLegacyBlob(t *testing.T, svc *Service, adapter *raceAdapter, key, conten
 }
 
 func TestInventoryDoesNotResurrectABlobDeletedAfterListing(t *testing.T) {
+	for name, reclaimed := range map[string]bool{"blob already reclaimed": true, "cleanup still pending": false} {
+		t.Run(name, func(t *testing.T) { testInventoryDuringADelete(t, reclaimed) })
+	}
+}
+
+func testInventoryDuringADelete(t *testing.T, reclaimed bool) {
 	svc, _, adapter := newRaceService(t)
 	stored := putLegacyBlob(t, svc, adapter, "photo", "legacy")
 	storetest.IndexObject(t, svc.Store, domain.ObjectRecord{Bucket: "images", Key: "photo", ProviderAccountID: "local", RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size})
 	adapter.afterList = func() {
 		if err := svc.DeleteObject(t.Context(), "images", "photo"); err != nil {
 			t.Fatal(err)
+		}
+		if reclaimed {
+			drainCleanups(t, svc)
 		}
 	}
 	job, err := runInventory(t, svc)
@@ -208,6 +220,7 @@ func TestInventoryDoesNotResurrectABlobDeletedAfterListing(t *testing.T) {
 	if object, err := svc.Store.GetObject(t.Context(), "images", "photo"); err == nil {
 		t.Fatalf("deleted object came back: %+v", object)
 	}
+	drainCleanups(t, svc)
 	// A blob written again at the same place by someone else is imported by a
 	// job that lists it after the deletion.
 	putLegacyBlob(t, svc, adapter, "photo", "uploaded again")

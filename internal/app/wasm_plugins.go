@@ -169,16 +169,16 @@ func (s *Service) normalizeWASMPlugin(plugin *domain.WASMPlugin) error {
 func (s *Service) enqueueWASMPlugins(ctx context.Context, event string, object domain.ObjectRecord) error {
 	// Store.PutObject owns the authoritative updated_at timestamp. Reload it so
 	// identical-byte overwrites still create a distinct, race-detectable job.
+	plugins, err := s.Store.ListWASMPlugins(ctx, true)
+	if err != nil || len(plugins) == 0 {
+		return err
+	}
 	persisted, err := s.Store.GetObject(ctx, object.Bucket, object.Key)
 	if err != nil {
 		return err
 	}
 	object.CreatedAt = persisted.CreatedAt
 	object.UpdatedAt = persisted.UpdatedAt
-	plugins, err := s.Store.ListWASMPlugins(ctx, true)
-	if err != nil {
-		return err
-	}
 	enqueued := false
 	for _, plugin := range plugins {
 		if !wasmPluginMatches(plugin, event, object) {

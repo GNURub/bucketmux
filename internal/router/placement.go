@@ -24,11 +24,19 @@ func NewPlacementRouter(store ProviderLister) *PlacementRouter {
 }
 
 func (r *PlacementRouter) Choose(ctx context.Context, input domain.PutObjectInput, exclude map[string]bool) (domain.ProviderAccount, error) {
+	chosen, _, err := r.ChooseWithShortfall(ctx, input, exclude)
+	return chosen, err
+}
+
+// ChooseWithShortfall also returns the providers that would rank at least as
+// high as the choice and were passed over for lack of free capacity. Releasing
+// bytes on one of them may change the choice.
+func (r *PlacementRouter) ChooseWithShortfall(ctx context.Context, input domain.PutObjectInput, exclude map[string]bool) (domain.ProviderAccount, []string, error) {
 	providers, err := r.store.ListProviders(ctx, true)
 	if err != nil {
-		return domain.ProviderAccount{}, err
+		return domain.ProviderAccount{}, nil, err
 	}
-	var candidates []domain.ProviderAccount
+	var candidates, short []domain.ProviderAccount
 	for _, p := range providers {
 		if exclude != nil && exclude[p.ID] {
 			continue
@@ -36,7 +44,8 @@ func (r *PlacementRouter) Choose(ctx context.Context, input domain.PutObjectInpu
 		if providerUnavailable(p, time.Now().UTC()) {
 			continue
 		}
-		if available := remaining(p); input.Size > available {
+		if lacksCapacity(p, input) {
+			short = append(short, p)
 			continue
 		}
 		if violatesProviderPolicy(p, input) {
@@ -45,7 +54,7 @@ func (r *PlacementRouter) Choose(ctx context.Context, input domain.PutObjectInpu
 		candidates = append(candidates, p)
 	}
 	if len(candidates) == 0 {
-		return domain.ProviderAccount{}, ErrNoProviderAvailable
+		return domain.ProviderAccount{}, shortfall(short, nil), ErrNoProviderAvailable
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		leftFree := remaining(candidates[i])
@@ -63,14 +72,29 @@ func (r *PlacementRouter) Choose(ctx context.Context, input domain.PutObjectInpu
 		}
 		return candidates[i].ID < candidates[j].ID
 	})
-	return candidates[0], nil
+	return candidates[0], shortfall(short, &candidates[0]), nil
+}
+
+func lacksCapacity(p domain.ProviderAccount, input domain.PutObjectInput) bool {
+	if input.Size > remaining(p) {
+		return true
+	}
+	minFree := int64Setting(p, "min_free_bytes")
+	return minFree > 0 && remaining(p)-input.Size < minFree
+}
+
+func shortfall(short []domain.ProviderAccount, chosen *domain.ProviderAccount) []string {
+	var ids []string
+	for _, p := range short {
+		if chosen == nil || p.Priority <= chosen.Priority {
+			ids = append(ids, p.ID)
+		}
+	}
+	return ids
 }
 
 func violatesProviderPolicy(p domain.ProviderAccount, input domain.PutObjectInput) bool {
 	if maxObjectSize := MaxObjectSize(p); maxObjectSize > 0 && input.Size > maxObjectSize {
-		return true
-	}
-	if minFree := int64Setting(p, "min_free_bytes"); minFree > 0 && remaining(p)-input.Size < minFree {
 		return true
 	}
 	if monthlyLimit := int64Setting(p, "monthly_upload_quota_bytes"); monthlyLimit > 0 {

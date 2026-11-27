@@ -7,7 +7,7 @@ import (
 )
 
 func (s *Store) ReplaceBucketNotifications(ctx context.Context, bucket string, notifications []domain.BucketNotification) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

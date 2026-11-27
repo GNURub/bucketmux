@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -12,6 +13,13 @@ import (
 // quota. The database update is the authority for both single- and
 // multi-instance placement; router snapshots are only an ordering hint.
 func (s *Store) ReserveProviderCapacity(ctx context.Context, reservation domain.ProviderReservation, marginBytes, monthlyLimitBytes int64, period string) (bool, error) {
+	return s.ReserveProviderCapacityForBlob(ctx, reservation, marginBytes, monthlyLimitBytes, period, nil)
+}
+
+// ReserveProviderCapacityForBlob also records intent, when given, in the same
+// transaction, so that the write intent is durable before the upload starts at
+// no extra commit. Nothing is written when the capacity is refused.
+func (s *Store) ReserveProviderCapacityForBlob(ctx context.Context, reservation domain.ProviderReservation, marginBytes, monthlyLimitBytes int64, period string, intent *domain.BlobCleanup) (bool, error) {
 	if reservation.ID == "" || reservation.ProviderAccountID == "" || reservation.Bytes < 0 {
 		return false, fmt.Errorf("reservation id, provider id and non-negative bytes are required")
 	}
@@ -28,7 +36,7 @@ func (s *Store) ReserveProviderCapacity(ctx context.Context, reservation domain.
 		monthlyLimitBytes = 0
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -61,6 +69,12 @@ WHERE id = ? AND enabled = 1
 	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO provider_reservations (id, provider_account_id, bytes, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`), reservation.ID, reservation.ProviderAccountID, reservation.Bytes, reservation.CreatedAt.UTC().Format(time.RFC3339Nano), reservation.ExpiresAt.UTC().Format(time.RFC3339Nano)); err != nil {
 		return false, err
 	}
+	if intent != nil {
+		query, args := blobIntentInsert(*intent)
+		if _, err := tx.ExecContext(ctx, s.rebind(query), args...); err != nil {
+			return false, fmt.Errorf("record blob write intent: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
@@ -77,14 +91,23 @@ func (s *Store) CommitProviderReservationForBlob(ctx context.Context, reservatio
 	if actualBytes < 0 {
 		return fmt.Errorf("actual bytes cannot be negative")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	// Make the first transaction statement a write. This avoids read-to-write
-	// transaction upgrades and remains safe for legacy files opened by Turso.
-	result, err := tx.ExecContext(ctx, s.rebind(`
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		// The first statement is a write. This avoids read-to-write transaction
+		// upgrades and remains safe for legacy files opened by Turso.
+		if err := s.commitReservation(ctx, tx, reservationID, actualBytes); err != nil {
+			return err
+		}
+		if intentID == "" {
+			return nil
+		}
+		return s.txExpectOne(ctx, tx, ErrBlobIntentLost, `UPDATE blob_cleanups SET size = ? WHERE id = ? AND status = ?`, actualBytes, intentID, domain.BlobCleanupIntent)
+	})
+}
+
+// commitReservation turns a reservation into provider usage. It returns
+// ErrNotFound when the reservation no longer exists.
+func (s *Store) commitReservation(ctx context.Context, tx *sql.Tx, reservationID string, actualBytes int64) error {
+	if err := s.txExpectOne(ctx, tx, ErrNotFound, `
 UPDATE provider_accounts SET
   reserved_bytes = CASE
     WHEN reserved_bytes < COALESCE((SELECT bytes FROM provider_reservations WHERE id = ?), 0) THEN 0
@@ -94,30 +117,15 @@ UPDATE provider_accounts SET
   monthly_uploaded_bytes = monthly_uploaded_bytes + ?,
   availability_status = '', availability_message = '', unavailable_until = '', updated_at = ?
 WHERE id = (SELECT provider_account_id FROM provider_reservations WHERE id = ?)
-`), reservationID, reservationID, actualBytes, actualBytes, time.Now().UTC().Format(time.RFC3339Nano), reservationID)
-	if err != nil {
+`, reservationID, reservationID, actualBytes, actualBytes, time.Now().UTC().Format(time.RFC3339Nano), reservationID); err != nil {
 		return err
 	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if changed != 1 {
-		return ErrNotFound
-	}
-	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM provider_reservations WHERE id = ?`), reservationID); err != nil {
-		return err
-	}
-	if intentID != "" {
-		if err := s.txExpectOne(ctx, tx, ErrBlobIntentLost, `UPDATE blob_cleanups SET size = ? WHERE id = ? AND status = ?`, actualBytes, intentID, domain.BlobCleanupIntent); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	_, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM provider_reservations WHERE id = ?`), reservationID)
+	return err
 }
 
 func (s *Store) ReleaseProviderReservation(ctx context.Context, reservationID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -148,7 +156,7 @@ WHERE id = (SELECT provider_account_id FROM provider_reservations WHERE id = ?)
 }
 
 func (s *Store) RecoverExpiredProviderReservations(ctx context.Context, before time.Time) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return 0, err
 	}

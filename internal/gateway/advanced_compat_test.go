@@ -98,6 +98,7 @@ func TestVersioningDeleteMarkerAndObjectLock(t *testing.T) {
 	}
 	versionOne := putVersion("one")
 	versionTwo := putVersion("two")
+	drainCleanups(t, handler)
 	putOldTags := httptest.NewRequest(http.MethodPut, "/images/versioned.txt?tagging&versionId="+versionOne, strings.NewReader(`<Tagging><TagSet><Tag><Key>release</Key><Value>one</Value></Tag></TagSet></Tagging>`))
 	addAuth(putOldTags)
 	response = httptest.NewRecorder()
@@ -137,6 +138,7 @@ func TestVersioningDeleteMarkerAndObjectLock(t *testing.T) {
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("remove delete marker status=%d body=%s", response.Code, response.Body.String())
 	}
+	drainCleanups(t, handler)
 	getLatest := httptest.NewRequest(http.MethodGet, "/images/versioned.txt", nil)
 	addAuth(getLatest)
 	response = httptest.NewRecorder()

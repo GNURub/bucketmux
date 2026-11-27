@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,13 +34,28 @@ func scanBlobCleanup(row scanner) (domain.BlobCleanup, error) {
 // CreateBlobIntent records, before a blob is uploaded, that the blob must be
 // reclaimed at job.NextAttemptAt unless an index commit consumes the intent.
 func (s *Store) CreateBlobIntent(ctx context.Context, job domain.BlobCleanup) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.exec(ctx, `INSERT INTO blob_cleanups (`+blobCleanupColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?)`,
-		job.ID, domain.BlobCleanupIntent, job.ProviderAccountID, job.Bucket, job.Key, job.RemoteBucket, job.RemoteKey, job.ChecksumSHA256, job.Size, formatOptionalTime(job.NextAttemptAt), now, now)
-	if err != nil {
+	query, args := blobIntentInsert(job)
+	if _, err := s.exec(ctx, query, args...); err != nil {
 		return fmt.Errorf("record blob write intent: %w", err)
 	}
 	return nil
+}
+
+func blobIntentInsert(job domain.BlobCleanup) (string, []any) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	return `INSERT INTO blob_cleanups (` + blobCleanupColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?)`,
+		[]any{job.ID, domain.BlobCleanupIntent, job.ProviderAccountID, job.Bucket, job.Key, job.RemoteBucket, job.RemoteKey, job.ChecksumSHA256, job.Size, formatOptionalTime(job.NextAttemptAt), now, now}
+}
+
+// HasReclaimableBlobCleanups reports whether cleanups that have not failed will
+// still release bytes of a provider, including ones that are running.
+func (s *Store) HasReclaimableBlobCleanups(ctx context.Context, providerID string) (bool, error) {
+	var found int
+	err := s.queryRow(ctx, `SELECT 1 FROM blob_cleanups WHERE provider_account_id = ? AND status = ? AND size > 0 AND last_error = '' LIMIT 1`, providerID, domain.BlobCleanupPending).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // SetBlobIntentLocation stores where the provider actually put the blob.
@@ -154,44 +171,104 @@ func (s *Store) GetBlobCleanup(ctx context.Context, id string) (domain.BlobClean
 // an expired intent turns it into a pending cleanup, after which no index commit
 // can consume it any more.
 func (s *Store) ClaimBlobCleanup(ctx context.Context, job domain.BlobCleanup, leaseUntil time.Time) (domain.BlobCleanup, bool, error) {
-	claimed, err := s.execOne(ctx, `UPDATE blob_cleanups SET status = ?, attempts = attempts + 1, revision = revision + 1, next_attempt_at = ?, updated_at = ? WHERE id = ? AND revision = ? AND status = ?`,
-		domain.BlobCleanupPending, formatOptionalTime(leaseUntil), time.Now().UTC().Format(time.RFC3339Nano), job.ID, job.Revision, job.Status)
-	if err != nil || !claimed {
+	claimed, err := s.ClaimBlobCleanups(ctx, []domain.BlobCleanup{job}, leaseUntil)
+	if err != nil || len(claimed) == 0 {
 		return job, false, err
 	}
-	job.Status = domain.BlobCleanupPending
-	job.Attempts++
-	job.Revision++
-	return job, true, nil
+	return claimed[0], true, nil
+}
+
+// ClaimBlobCleanups claims each of jobs in one transaction and returns those
+// that nobody else changed or claimed since they were read.
+func (s *Store) ClaimBlobCleanups(ctx context.Context, jobs []domain.BlobCleanup, leaseUntil time.Time) ([]domain.BlobCleanup, error) {
+	if len(jobs) == 0 {
+		return nil, nil
+	}
+	var claimed []domain.BlobCleanup
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		for _, job := range slices.SortedFunc(slices.Values(jobs), func(a, b domain.BlobCleanup) int { return strings.Compare(a.ID, b.ID) }) {
+			result, err := tx.ExecContext(ctx, s.rebind(`UPDATE blob_cleanups SET status = ?, attempts = attempts + 1, revision = revision + 1, next_attempt_at = ?, updated_at = ? WHERE id = ? AND revision = ? AND status = ?`),
+				domain.BlobCleanupPending, formatOptionalTime(leaseUntil), now, job.ID, job.Revision, job.Status)
+			if err != nil {
+				return err
+			}
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if changed != 1 {
+				continue
+			}
+			job.Status = domain.BlobCleanupPending
+			job.Attempts++
+			job.Revision++
+			claimed = append(claimed, job)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return claimed, nil
+}
+
+// FinishedBlobCleanup is a claimed cleanup that ran. Deleted reports that its
+// blob was removed rather than kept because something references it.
+type FinishedBlobCleanup struct {
+	Job     domain.BlobCleanup
+	Deleted bool
 }
 
 // CompleteBlobCleanup removes a finished cleanup. When the blob was deleted its
 // bytes are released from the provider usage in the same transaction, so they
 // are released exactly once. A cleanup that was enqueued again meanwhile stays.
 func (s *Store) CompleteBlobCleanup(ctx context.Context, job domain.BlobCleanup, deleted bool) error {
+	return s.CompleteBlobCleanups(ctx, []FinishedBlobCleanup{{Job: job, Deleted: deleted}})
+}
+
+// CompleteBlobCleanups is CompleteBlobCleanup for several cleanups in one
+// transaction.
+func (s *Store) CompleteBlobCleanups(ctx context.Context, finished []FinishedBlobCleanup) error {
+	if len(finished) == 0 {
+		return nil
+	}
 	return s.inTx(ctx, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM blob_cleanups WHERE id = ? AND revision = ?`), job.ID, job.Revision)
-		if err != nil {
-			return err
-		}
-		// Recorded in the same transaction that drops the cleanup row, so an
-		// inventory import always sees one of the two. BucketMux's own blobs
-		// are never imported and need no tombstone.
-		if deleted && !strings.HasPrefix(job.RemoteKey, generatedKeyPrefix) {
-			// Local blobs of older releases lie under the logical bucket
-			// rather than the recorded remote bucket, so both are covered.
-			for _, bucket := range []string{job.RemoteBucket, job.Bucket} {
-				if err := s.recordBlobTombstone(ctx, tx, bucket, job.RemoteKey, time.Now().UTC()); err != nil {
-					return err
+		released := map[string]int64{}
+		for _, done := range slices.SortedFunc(slices.Values(finished), func(a, b FinishedBlobCleanup) int { return strings.Compare(a.Job.ID, b.Job.ID) }) {
+			job := done.Job
+			result, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM blob_cleanups WHERE id = ? AND revision = ?`), job.ID, job.Revision)
+			if err != nil {
+				return err
+			}
+			// Recorded in the same transaction that drops the cleanup row, so an
+			// inventory import always sees one of the two. BucketMux's own blobs
+			// are never imported and need no tombstone.
+			if done.Deleted && !strings.HasPrefix(job.RemoteKey, generatedKeyPrefix) {
+				// Local blobs of older releases lie under the logical bucket
+				// rather than the recorded remote bucket, so both are covered.
+				for _, bucket := range []string{job.RemoteBucket, job.Bucket} {
+					if err := s.recordBlobTombstone(ctx, tx, bucket, job.RemoteKey, time.Now().UTC()); err != nil {
+						return err
+					}
 				}
 			}
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if changed == 1 && done.Deleted {
+				released[job.ProviderAccountID] += job.Size
+			}
 		}
-		changed, err := result.RowsAffected()
-		if err != nil || changed != 1 || !deleted {
-			return err
+		// Provider rows are locked after every cleanup row, and in a fixed order.
+		for _, providerID := range slices.Sorted(maps.Keys(released)) {
+			size := released[providerID]
+			if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE provider_accounts SET used_bytes = CASE WHEN used_bytes < ? THEN 0 ELSE used_bytes - ? END, updated_at = ? WHERE id = ?`), size, size, time.Now().UTC().Format(time.RFC3339Nano), providerID); err != nil {
+				return err
+			}
 		}
-		_, err = tx.ExecContext(ctx, s.rebind(`UPDATE provider_accounts SET used_bytes = CASE WHEN used_bytes < ? THEN 0 ELSE used_bytes - ? END, updated_at = ? WHERE id = ?`), job.Size, job.Size, time.Now().UTC().Format(time.RFC3339Nano), job.ProviderAccountID)
-		return err
+		return nil
 	})
 }
 
@@ -244,7 +321,7 @@ func (s *Store) BlobReferences(ctx context.Context, remoteKeys []string, aliasSe
 }
 
 func (s *Store) inTx(ctx context.Context, apply func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

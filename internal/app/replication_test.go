@@ -150,6 +150,7 @@ func TestPutObjectReplicatesToSelectedBucketProviders(t *testing.T) {
 	if err := svc.DeleteObject(context.Background(), "images", "photos/demo.txt"); err != nil {
 		t.Fatalf("DeleteObject() error = %v", err)
 	}
+	drainCleanups(t, svc)
 	if _, err := os.Stat(replicaPath); !os.IsNotExist(err) {
 		t.Fatalf("replica file still exists or stat failed unexpectedly: %v", err)
 	}

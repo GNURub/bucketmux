@@ -200,6 +200,7 @@ func TestUpgradeKeepsLegacyDataReadableAndDeletable(t *testing.T) {
 		if _, err := svc.RestoreTrashObject(ctx, entry.ID); err != nil {
 			t.Fatal(err)
 		}
+		drain()
 		assertContent(t, svc, "trashed", "t.txt", "legacy-trashed")
 		if _, err := svc.DeleteObjectWithOptions(ctx, "trashed", "t.txt", DeleteObjectOptions{Permanent: true}); err != nil {
 			t.Fatal(err)

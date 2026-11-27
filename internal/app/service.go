@@ -38,10 +38,20 @@ type Service struct {
 	MinMultipartPartBytes int64
 
 	keyLocks keyedMutex
-	bucketMu sync.Mutex
+	// cleanupLock serialises the cleanup batches of this process.
+	cleanupLock keyedMutex
+	bucketMu    sync.Mutex
 	// blobIntentRenewEvery overrides how often running uploads renew their
 	// write intent.
 	blobIntentRenewEvery time.Duration
+	// blobCleanupEvery overrides how often the cleanup worker polls.
+	blobCleanupEvery time.Duration
+	// blobCleanupSettleFor overrides how long a woken cleanup worker gathers
+	// further cleanups.
+	blobCleanupSettleFor time.Duration
+	// afterObjectChange, set only by tests, runs after an index change
+	// committed, to interleave work with multi-step operations.
+	afterObjectChange func(store.ObjectChange)
 	// multipartTouchEvery overrides how often a transfer renews its multipart
 	// upload.
 	multipartTouchEvery time.Duration
@@ -51,6 +61,7 @@ type Service struct {
 	HookHTTPClient  *http.Client
 	HookRetryDelay  func(attempts int) time.Duration
 	hookWorkerWake  chan struct{}
+	blobCleanupWake chan struct{}
 	migrationWake   chan struct{}
 	replicationWake chan struct{}
 	inventoryWake   chan struct{}
@@ -108,6 +119,7 @@ func NewService(ctx context.Context, cfg config.Config) (*Service, error) {
 		WorkerLeaseTTL:  time.Duration(cfg.Coordination.Redis.LeaseTTLSeconds) * time.Second,
 		HookHTTPClient:  &http.Client{Timeout: defaultHookTimeout},
 		hookWorkerWake:  make(chan struct{}, 1),
+		blobCleanupWake: make(chan struct{}, 1),
 		migrationWake:   make(chan struct{}, 1),
 		replicationWake: make(chan struct{}, 1),
 		inventoryWake:   make(chan struct{}, 1),
@@ -347,9 +359,18 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	excluded := map[string]bool{}
 	var primary domain.ProviderAccount
 	var stored domain.StoredObject
-	var intentID string
+	var intent domain.BlobCleanup
+	var reservationID string
+	reclaimed := false
 	for {
-		primary, err = s.Router.Choose(ctx, input, excluded)
+		var short []string
+		primary, short, err = s.Router.ChooseWithShortfall(ctx, input, excluded)
+		if !reclaimed && len(short) > 0 {
+			reclaimed = true
+			if s.reclaimCapacity(ctx, short...) {
+				continue
+			}
+		}
 		if err != nil {
 			return domain.ObjectRecord{}, err
 		}
@@ -358,7 +379,15 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 		if minFree := intSetting(primary.Settings, "min_free_bytes"); minFree > margin {
 			margin = minFree
 		}
-		reserved, reserveErr := s.Store.ReserveProviderCapacity(ctx, reservation, margin, intSetting(primary.Settings, "monthly_upload_quota_bytes"), time.Now().UTC().Format("2006-01"))
+		if err := spool.rewind(); err != nil {
+			return domain.ObjectRecord{}, err
+		}
+		attempt, planned, err := s.planBlob(primary, input)
+		if err != nil {
+			return domain.ObjectRecord{}, err
+		}
+		// The intent is durable together with the reservation.
+		reserved, reserveErr := s.reserveCapacity(ctx, reservation, margin, intSetting(primary.Settings, "monthly_upload_quota_bytes"), &planned)
 		if reserveErr != nil {
 			return domain.ObjectRecord{}, fmt.Errorf("reserve provider capacity: %w", reserveErr)
 		}
@@ -366,11 +395,7 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			excluded[primary.ID] = true
 			continue
 		}
-		if err := spool.rewind(); err != nil {
-			s.releaseReservation(ctx, reservation.ID)
-			return domain.ObjectRecord{}, err
-		}
-		stored, intentID, err = s.writeBlob(ctx, primary, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+		stored, intent, err = s.uploadBlob(ctx, primary, attempt, planned, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
 			return s.putUploadSpoolOnProvider(ctx, primary, attempt, spool)
 		})
 		if err != nil {
@@ -382,20 +407,16 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			}
 			return domain.ObjectRecord{}, err
 		}
-		if err := s.Store.CommitProviderReservationForBlob(ctx, reservation.ID, stored.Size, intentID); err != nil {
-			s.releaseReservation(ctx, reservation.ID)
-			s.discardBlob(ctx, intentID)
-			return domain.ObjectRecord{}, fmt.Errorf("commit provider reservation: %w", err)
-		}
+		reservationID = reservation.ID
 		break
 	}
 	// From here on, a failure reclaims the new blob and leaves the previously
-	// committed object untouched. Discarding is a no-op if an ambiguous commit
-	// error hid a successful one.
+	// committed object untouched, even if an ambiguous commit error hid a
+	// successful one.
 	indexed := false
 	defer func() {
 		if !indexed {
-			s.discardBlob(ctx, intentID)
+			s.abandonUpload(ctx, reservationID, stored.Size, intent)
 		}
 	}()
 	if stored.ChecksumSHA256 == "" {
@@ -439,7 +460,7 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 		obj.VersionID = randomIdentifier("v-", 12)
 	}
 	for attempt := 1; ; attempt++ {
-		change := store.ObjectChange{Bucket: obj.Bucket, Key: obj.Key, Next: &obj, ReplicaTargets: targets, IntentID: intentID, RemoveVersion: replacedNull}
+		change := store.ObjectChange{Bucket: obj.Bucket, Key: obj.Key, Next: &obj, ReplicaTargets: targets, IntentID: intent.ID, Reservation: &store.ReservationCommit{ID: reservationID, Bytes: stored.Size}, RemoveVersion: replacedNull}
 		if !isNewObject {
 			current := existing
 			change.Current = &current
@@ -769,6 +790,16 @@ func (s *Service) UpsertProviderFromAdmin(ctx context.Context, account domain.Pr
 		s.recordProviderHealth(ctx, account, validation.Health)
 	}
 	return nil
+}
+
+// DeleteProvider removes a provider that nothing needs any more. Its due
+// cleanups run first, so that a provider that was just emptied can go.
+func (s *Service) DeleteProvider(ctx context.Context, id string) error {
+	if err := s.drainBlobCleanups(ctx, time.Now().UTC(), func(job domain.BlobCleanup) bool { return job.ProviderAccountID == id }); err != nil {
+		// Failed cleanups stay pending, which the check below reports.
+		s.recordWorkerFailure(blobCleanupWorkerName, err)
+	}
+	return s.Store.DeleteProvider(ctx, id)
 }
 
 func (s *Service) putOnProvider(ctx context.Context, account domain.ProviderAccount, input domain.PutObjectInput, body io.Reader) (domain.StoredObject, error) {

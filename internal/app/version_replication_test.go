@@ -64,6 +64,7 @@ func TestVersionPromotionRebuildsCurrentReplicas(t *testing.T) {
 	if _, err := svc.DeleteObjectWithOptions(t.Context(), "images", "versioned.txt", DeleteObjectOptions{VersionID: deleted.VersionID}); err != nil {
 		t.Fatal(err)
 	}
+	drainCleanups(t, svc)
 	replicas, err := svc.Store.ListObjectReplicas(t.Context(), "images", "versioned.txt")
 	if err != nil || len(replicas) != 1 || replicas[0].Status != "pending" {
 		t.Fatalf("promoted replicas=%+v err=%v", replicas, err)

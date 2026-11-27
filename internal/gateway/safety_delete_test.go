@@ -22,6 +22,7 @@ func TestDeleteObjectsHonoursVersionIDs(t *testing.T) {
 	if !strings.Contains(result, "<VersionId>"+first+"</VersionId>") || strings.Contains(result, "<Error>") {
 		t.Fatalf("result=%s", result)
 	}
+	drainCleanups(t, handler)
 	expectObject(t, handler, "/images/d.txt", "two")
 	expectObject(t, handler, "/images/d.txt?versionId="+second, "two")
 	expectStatus(t, serve(handler, http.MethodGet, "/images/d.txt?versionId="+first, ""), http.StatusNotFound)
@@ -37,6 +38,7 @@ func TestDeleteObjectsHonoursVersionIDs(t *testing.T) {
 	if !strings.Contains(marker, "<DeleteMarker>true</DeleteMarker>") || !strings.Contains(marker, "<DeleteMarkerVersionId>v-") {
 		t.Fatalf("delete marker result=%s", marker)
 	}
+	drainCleanups(t, handler)
 	expectObject(t, handler, "/images/d.txt?versionId="+second, "two")
 }
 

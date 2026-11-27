@@ -220,5 +220,6 @@ func TestVersionRemovalLosesToAConcurrentRestore(t *testing.T) {
 	if _, err := first.Store.GetObjectVersion(t.Context(), "images", "k", version.VersionID); err != nil {
 		t.Errorf("version row of the current object is gone: %v", err)
 	}
+	drainCleanups(t, first)
 	assertContent(t, first, "images", "k", "one")
 }

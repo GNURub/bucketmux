@@ -203,7 +203,7 @@ func (s *Service) migrateObjectToProvider(ctx context.Context, obj domain.Object
 	if minFree := intSetting(targetAccount.Settings, "min_free_bytes"); minFree > margin {
 		margin = minFree
 	}
-	reserved, err := s.Store.ReserveProviderCapacity(ctx, reservation, margin, intSetting(targetAccount.Settings, "monthly_upload_quota_bytes"), time.Now().UTC().Format("2006-01"))
+	reserved, err := s.reserveCapacity(ctx, reservation, margin, intSetting(targetAccount.Settings, "monthly_upload_quota_bytes"), nil)
 	if err != nil {
 		return err
 	}
@@ -219,7 +219,7 @@ func (s *Service) migrateObjectToProvider(ctx context.Context, obj domain.Object
 	input := domain.PutObjectInput{Bucket: obj.Bucket, Key: obj.Key, Size: obj.Size, ContentType: obj.ContentType, ChecksumSHA256: obj.ChecksumSHA256}
 	sourceHash := sha256.New()
 	source := io.TeeReader(body, sourceHash)
-	stored, intentID, err := s.writeBlob(ctx, targetAccount, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+	stored, intent, err := s.writeBlob(ctx, targetAccount, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
 		return s.putOnProvider(ctx, targetAccount, attempt, source)
 	})
 	if err != nil {
@@ -228,8 +228,13 @@ func (s *Service) migrateObjectToProvider(ctx context.Context, obj domain.Object
 		return err
 	}
 	// Reclaims the copy unless the index ends up referencing it.
-	defer s.discardBlob(ctx, intentID)
-	if err := s.Store.CommitProviderReservationForBlob(ctx, reservation.ID, stored.Size, intentID); err != nil {
+	committed := false
+	defer func() {
+		if !committed {
+			s.discardBlob(ctx, intent)
+		}
+	}()
+	if err := s.Store.CommitProviderReservationForBlob(ctx, reservation.ID, stored.Size, intent.ID); err != nil {
 		s.releaseReservation(ctx, reservation.ID)
 		return err
 	}
@@ -256,11 +261,11 @@ func (s *Service) migrateObjectToProvider(ctx context.Context, obj domain.Object
 	}
 	var cleanups []string
 	if mode == domain.MigrationModeCopy {
-		cleanups, err = s.Store.CommitObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: targetProviderID, Generation: obj.Generation, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: checksum, Status: replicaStatusSucceeded}, false, intentID)
+		cleanups, err = s.Store.CommitObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: targetProviderID, Generation: obj.Generation, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: checksum, Status: replicaStatusSucceeded}, false, intent.ID)
 	} else {
 		// Repoint the index only if it still holds the generation that was
 		// copied; otherwise the copy is stale and the source must be left alone.
-		cleanups, err = s.Store.RelocateObject(ctx, store.Relocation{From: obj, To: migrated, IntentID: intentID})
+		cleanups, err = s.Store.RelocateObject(ctx, store.Relocation{From: obj, To: migrated, IntentID: intent.ID})
 	}
 	if errors.Is(err, store.ErrGenerationConflict) {
 		return fmt.Errorf("object %s/%s changed during migration: %w", obj.Bucket, obj.Key, err)
@@ -268,6 +273,7 @@ func (s *Service) migrateObjectToProvider(ctx context.Context, obj domain.Object
 	if err != nil {
 		return err
 	}
+	committed = true
 	s.runBlobCleanups(ctx, cleanups)
 	return s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
 }

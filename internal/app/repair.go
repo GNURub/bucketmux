@@ -53,15 +53,20 @@ func (s *Service) RepairObject(ctx context.Context, bucket, key string) (RepairR
 	}
 	defer cleanup()
 	input := domain.PutObjectInput{Bucket: object.Bucket, Key: object.Key, Size: object.Size, ContentType: object.ContentType, Metadata: object.Metadata, Tags: object.Tags, ChecksumSHA256: checksum}
-	stored, intentID, err := s.writeBlob(ctx, account, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+	stored, intent, err := s.writeBlob(ctx, account, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
 		return s.putOnProvider(ctx, account, attempt, spool.file)
 	})
 	if err != nil {
 		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
 	}
-	defer s.discardBlob(ctx, intentID)
+	committed := false
+	defer func() {
+		if !committed {
+			s.discardBlob(ctx, intent)
+		}
+	}()
 	// Reclaiming the damaged blob releases its bytes, so the new one is added.
-	if err := s.Store.AccountBlobIntent(ctx, intentID, stored.Size); err != nil {
+	if err := s.Store.AccountBlobIntent(ctx, intent.ID, stored.Size); err != nil {
 		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
 	}
 	restored := object
@@ -73,10 +78,11 @@ func (s *Service) RepairObject(ctx context.Context, bucket, key string) (RepairR
 	if err := verifyBlobContent(ctx, adapter, decrypted, restored, object.Size, checksum); err != nil {
 		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
 	}
-	cleanups, err := s.Store.RelocateObject(ctx, store.Relocation{From: object, To: restored, IntentID: intentID, RepointVersions: true})
+	cleanups, err := s.Store.RelocateObject(ctx, store.Relocation{From: object, To: restored, IntentID: intent.ID, RepointVersions: true})
 	if err != nil {
 		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
 	}
+	committed = true
 	s.runBlobCleanups(ctx, cleanups)
 	return RepairResult{Bucket: bucket, Key: key, Repaired: true, Message: "primary object restored from a replica"}, nil
 }

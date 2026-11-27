@@ -87,7 +87,7 @@ func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, provide
 	if minFree := intSetting(account.Settings, "min_free_bytes"); minFree > margin {
 		margin = minFree
 	}
-	reserved, err := s.Store.ReserveProviderCapacity(ctx, reservation, margin, intSetting(account.Settings, "monthly_upload_quota_bytes"), time.Now().UTC().Format("2006-01"))
+	reserved, err := s.reserveCapacity(ctx, reservation, margin, intSetting(account.Settings, "monthly_upload_quota_bytes"), nil)
 	if err != nil {
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
@@ -109,7 +109,7 @@ func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, provide
 	}
 	defer func() { _ = body.Close() }()
 	input := domain.PutObjectInput{Bucket: obj.Bucket, Key: obj.Key, Size: obj.Size, ContentType: obj.ContentType, ChecksumSHA256: obj.ChecksumSHA256}
-	stored, intentID, err := s.writeBlob(ctx, account, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+	stored, intent, err := s.writeBlob(ctx, account, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
 		return s.putOnProvider(ctx, account, attempt, body)
 	})
 	if err != nil {
@@ -118,7 +118,12 @@ func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, provide
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
 	// Reclaims the copy unless it ends up recorded as a replica.
-	defer s.discardBlob(ctx, intentID)
+	committed := false
+	defer func() {
+		if !committed {
+			s.discardBlob(ctx, intent)
+		}
+	}()
 	if stored.ChecksumSHA256 == "" {
 		stored.ChecksumSHA256 = obj.ChecksumSHA256
 	}
@@ -132,11 +137,11 @@ func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, provide
 		s.releaseReservation(ctx, reservation.ID)
 		return s.failObjectReplica(ctx, obj, providerID, verifyErr)
 	}
-	if err := s.Store.CommitProviderReservationForBlob(ctx, reservation.ID, stored.Size, intentID); err != nil {
+	if err := s.Store.CommitProviderReservationForBlob(ctx, reservation.ID, stored.Size, intent.ID); err != nil {
 		s.releaseReservation(ctx, reservation.ID)
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
-	cleanups, err := s.Store.CommitObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: providerID, Generation: obj.Generation, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: stored.ChecksumSHA256, Status: replicaStatusSucceeded, Attempts: max(row.Attempts, 1), MaxAttempts: max(row.MaxAttempts, 1)}, true, intentID)
+	cleanups, err := s.Store.CommitObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: providerID, Generation: obj.Generation, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: stored.ChecksumSHA256, Status: replicaStatusSucceeded, Attempts: max(row.Attempts, 1), MaxAttempts: max(row.MaxAttempts, 1)}, true, intent.ID)
 	if errors.Is(err, store.ErrGenerationConflict) {
 		// Superseded: the new state has its own replica rows.
 		return s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
@@ -144,6 +149,7 @@ func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, provide
 	if err != nil {
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
+	committed = true
 	s.runBlobCleanups(ctx, cleanups)
 	return s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
 }

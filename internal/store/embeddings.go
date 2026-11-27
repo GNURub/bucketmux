@@ -41,7 +41,7 @@ func (s *Store) ReplaceObjectEmbeddings(ctx context.Context, object domain.Objec
 			return fmt.Errorf("embedding %d: %w", i, err)
 		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

@@ -54,7 +54,7 @@ func (s *Store) configurePGVector(ctx context.Context) error {
 		s.vectorBackend = "exact"
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}

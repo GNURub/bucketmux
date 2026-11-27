@@ -49,6 +49,19 @@ The object index avoids writes that cannot change state:
 
 Overwrites retain the full correctness path: stale embeddings are invalidated, explicit empty metadata/tags clear previous values, versions and protection are persisted, and replaced provider objects and replicas are cleaned up.
 
+## Write transaction budget
+
+With the embedded database, statements queue behind each other under concurrent load, and each write transaction costs the most. The object hot paths therefore have a fixed budget, enforced by `internal/app/hotpath_test.go`:
+
+| Request | Write transactions in the request |
+|---|---|
+| PUT (new key or unversioned overwrite) | 2: capacity reservation with the blob write intent, then the index change with the quota commit |
+| DELETE | 1: the index change, which also records the physical cleanup |
+
+The write intent is durable before any byte is uploaded. It is renewed while a long upload runs, and the index commit consumes it, which fails if the cleanup worker claimed it meanwhile.
+
+Physical deletes run in the cleanup worker, which index changes wake at once. It gathers further wake-ups for 100 ms, claims up to 32 cleanups in one transaction, deletes up to 4 blobs concurrently and records the results together (at least once a second while deletes are slow). Deleted bytes therefore leave the provider and its quota shortly after the response. A write that would skip or refuse a provider for lack of capacity runs that provider's pending cleanups first, as does deleting a provider.
+
 ## Tuning guidance
 
 | Workload | Recommendation |

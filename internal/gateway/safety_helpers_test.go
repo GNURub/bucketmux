@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gnurub/bucketmux/internal/app"
 	"github.com/gnurub/bucketmux/internal/domain"
@@ -53,6 +54,15 @@ func expectStatus(t *testing.T, response *httptest.ResponseRecorder, status int,
 		if !strings.Contains(response.Body.String(), fragment) {
 			t.Fatalf("body does not contain %q: %.600s", fragment, response.Body.String())
 		}
+	}
+}
+
+// drainCleanups runs the physical deletes that requests leave to the cleanup
+// worker, so that what is read afterwards survived them.
+func drainCleanups(t *testing.T, handler *Handler) {
+	t.Helper()
+	if err := handler.svc.RunDueBlobCleanups(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
 	}
 }
 

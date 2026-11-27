@@ -20,9 +20,26 @@ type keyedMutexEntry struct {
 	waiters int
 }
 
-func (m *keyedMutex) lock(ctx context.Context, bucket, key string) (func(), error) {
+// tryLock takes the lock only when it is free.
+func (m *keyedMutex) tryLock(bucket, key string) (func(), bool) {
+	id, entry, release := m.enter(bucket, key)
+	select {
+	case entry.held <- struct{}{}:
+		return func() {
+			<-entry.held
+			release(id)
+		}, true
+	default:
+		release(id)
+		return nil, false
+	}
+}
+
+// enter returns the entry of a key and the function that gives it up.
+func (m *keyedMutex) enter(bucket, key string) (objectKey, *keyedMutexEntry, func(objectKey)) {
 	id := objectKey{bucket: bucket, key: key}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.entries == nil {
 		m.entries = map[objectKey]*keyedMutexEntry{}
 	}
@@ -32,24 +49,26 @@ func (m *keyedMutex) lock(ctx context.Context, bucket, key string) (func(), erro
 		m.entries[id] = entry
 	}
 	entry.waiters++
-	m.mu.Unlock()
-
-	release := func() {
+	return id, entry, func(id objectKey) {
 		m.mu.Lock()
+		defer m.mu.Unlock()
 		entry.waiters--
 		if entry.waiters == 0 {
 			delete(m.entries, id)
 		}
-		m.mu.Unlock()
 	}
+}
+
+func (m *keyedMutex) lock(ctx context.Context, bucket, key string) (func(), error) {
+	id, entry, release := m.enter(bucket, key)
 	select {
 	case entry.held <- struct{}{}:
 		return func() {
 			<-entry.held
-			release()
+			release(id)
 		}, nil
 	case <-ctx.Done():
-		release()
+		release(id)
 		return nil, ctx.Err()
 	}
 }

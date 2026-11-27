@@ -51,6 +51,8 @@
 - `object_attributes` rows are removed with their `objects` row, so check them after taking the row lock and before deleting or swapping it.
 - Lock the current `objects` row before version rows.
 - Do not remove a row that references a blob without enqueueing its cleanup in the same transaction.
+- Start write transactions with `s.begin` or `s.inTx` so that `WriteTransactions` counts them; the hot paths have a tested budget.
+- Lock `blob_cleanups` rows before `provider_accounts` rows, and several rows of either table in ID order. `ApplyObjectChange` commits its reservation last.
 - Start transactions with a write to avoid read-to-write upgrades.
 - Do not use Postgres-only SQL unless Turso compatibility is intentionally changed everywhere.
 - Do not add raw `$1` placeholders; `rebind` is the portability layer.

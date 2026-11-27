@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -33,6 +34,18 @@ type Store struct {
 	dialect       dialect
 	vectorBackend string
 	vectorConfig  config.VectorSearchConfig
+	// writes counts write transactions, the dominant cost of the hot paths.
+	writes atomic.Uint64
+}
+
+// WriteTransactions returns how many write transactions, explicit or
+// autocommit, this store has started.
+func (s *Store) WriteTransactions() uint64 { return s.writes.Load() }
+
+// begin starts a write transaction.
+func (s *Store) begin(ctx context.Context) (*sql.Tx, error) {
+	s.writes.Add(1)
+	return s.db.BeginTx(ctx, nil)
 }
 
 func Open(path string) (*Store, error) {
@@ -149,6 +162,7 @@ func (s *Store) Ping(ctx context.Context) error {
 }
 
 func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	s.writes.Add(1)
 	return s.db.ExecContext(ctx, s.rebind(query), args...)
 }
 

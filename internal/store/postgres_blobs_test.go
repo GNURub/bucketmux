@@ -134,3 +134,98 @@ func TestPostgresLargeByteValuesAndBlobChanges(t *testing.T) {
 		t.Errorf("usage does not report %d bytes: %+v", large, usage)
 	}
 }
+
+// The PUT hot path writes the intent with the reservation and the quota with the
+// index change, and the cleanup worker claims and completes in batches.
+func TestPostgresUploadTransactionsAndCleanupBatches(t *testing.T) {
+	if os.Getenv("BUCKETMUX_RUN_POSTGRES_INTEGRATION") != "1" {
+		t.Skip("set BUCKETMUX_RUN_POSTGRES_INTEGRATION=1 to run")
+	}
+	s, err := OpenPostgres(config.PostgresStoreConfig{DSN: os.Getenv("POSTGRES_DSN"), MaxOpenConns: 10, MaxIdleConns: 5})
+	if err != nil {
+		t.Fatalf("OpenPostgres() error = %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
+	providerID, bucket := "pg-upload-"+suffix, "pg-upload-bucket-"+suffix
+	if err := s.UpsertProvider(ctx, domain.ProviderAccount{ID: providerID, Name: providerID, Kind: domain.ProviderKindS3Compat, Bucket: "remote", CapacityBytes: 100, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateBucket(ctx, domain.Bucket{Name: bucket}); err != nil {
+		t.Fatal(err)
+	}
+	account := func() domain.ProviderAccount {
+		t.Helper()
+		got, err := s.GetProvider(ctx, providerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	var ids []string
+	for i := range 3 {
+		name := fmt.Sprintf("%s-%d", suffix, i)
+		intent := domain.BlobCleanup{ID: "intent-" + name, ProviderAccountID: providerID, Bucket: bucket, Key: name, RemoteBucket: "remote", RemoteKey: "bucketmux-blobs/v1/x/" + name, NextAttemptAt: time.Now().Add(time.Hour)}
+		reservation := domain.ProviderReservation{ID: "res-" + name, ProviderAccountID: providerID, Bytes: 10}
+		if ok, err := s.ReserveProviderCapacityForBlob(ctx, reservation, 0, 0, "2026-01", &intent); err != nil || !ok {
+			t.Fatalf("ReserveProviderCapacityForBlob() = %v, %v", ok, err)
+		}
+		object := domain.ObjectRecord{Bucket: bucket, Key: name, ProviderAccountID: providerID, RemoteBucket: "remote", RemoteKey: intent.RemoteKey, Size: 10, Generation: "g-" + name}
+		change := ObjectChange{Bucket: bucket, Key: name, Next: &object, IntentID: intent.ID, Reservation: &ReservationCommit{ID: "missing", Bytes: 10}}
+		if _, err := s.ApplyObjectChange(ctx, change); !errors.Is(err, ErrReservationLost) {
+			t.Fatalf("lost reservation error = %v", err)
+		}
+		change.Reservation.ID = reservation.ID
+		if _, err := s.ApplyObjectChange(ctx, change); err != nil {
+			t.Fatalf("ApplyObjectChange() error = %v", err)
+		}
+		cleanups, err := s.ApplyObjectChange(ctx, ObjectChange{Bucket: bucket, Key: name, Current: &object})
+		if err != nil || len(cleanups) != 1 {
+			t.Fatalf("ApplyObjectChange(delete) = %v, %v", cleanups, err)
+		}
+		ids = append(ids, cleanups...)
+	}
+	// A refused reservation records no intent.
+	refused := domain.BlobCleanup{ID: "intent-refused-" + suffix, ProviderAccountID: providerID, Bucket: bucket, Key: "refused", NextAttemptAt: time.Now().Add(time.Hour)}
+	if ok, err := s.ReserveProviderCapacityForBlob(ctx, domain.ProviderReservation{ID: "res-refused-" + suffix, ProviderAccountID: providerID, Bytes: 1000}, 0, 0, "2026-01", &refused); err != nil || ok {
+		t.Fatalf("refused reservation = %v, %v", ok, err)
+	}
+	if _, err := s.GetBlobCleanup(ctx, refused.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("refused intent error = %v", err)
+	}
+	if got := account(); got.UsedBytes != 30 || got.ReservedBytes != 0 {
+		t.Fatalf("used=%d reserved=%d", got.UsedBytes, got.ReservedBytes)
+	}
+	if found, err := s.HasReclaimableBlobCleanups(ctx, providerID); err != nil || !found {
+		t.Fatalf("HasReclaimableBlobCleanups() = %v, %v", found, err)
+	}
+	var jobs []domain.BlobCleanup
+	for _, id := range ids {
+		job, err := s.GetBlobCleanup(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs = append(jobs, job)
+	}
+	claimed, err := s.ClaimBlobCleanups(ctx, jobs, time.Now().Add(time.Minute))
+	if err != nil || len(claimed) != 3 {
+		t.Fatalf("ClaimBlobCleanups() = %d, %v", len(claimed), err)
+	}
+	if again, err := s.ClaimBlobCleanups(ctx, jobs, time.Now().Add(time.Minute)); err != nil || len(again) != 0 {
+		t.Fatalf("second claim = %d, %v", len(again), err)
+	}
+	finished := []FinishedBlobCleanup{{Job: claimed[0], Deleted: true}, {Job: claimed[1], Deleted: true}, {Job: claimed[2]}}
+	for range 2 {
+		// Completing twice releases the bytes once.
+		if err := s.CompleteBlobCleanups(ctx, finished); err != nil {
+			t.Fatalf("CompleteBlobCleanups() error = %v", err)
+		}
+	}
+	if got := account(); got.UsedBytes != 10 {
+		t.Fatalf("used=%d, want the kept blob only", got.UsedBytes)
+	}
+	if found, err := s.HasReclaimableBlobCleanups(ctx, providerID); err != nil || found {
+		t.Fatalf("HasReclaimableBlobCleanups() after completion = %v, %v", found, err)
+	}
+}

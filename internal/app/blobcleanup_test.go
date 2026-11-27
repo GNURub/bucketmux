@@ -146,7 +146,7 @@ func TestAbandonedUploadsAreReclaimedAndCannotBeIndexedLate(t *testing.T) {
 		t.Errorf("files = %q", files)
 	}
 	late := domain.ObjectRecord{Bucket: "images", Key: "crashed", ProviderAccountID: "local", RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Generation: newGeneration()}
-	if err := svc.applyObjectChange(t.Context(), store.ObjectChange{Bucket: "images", Key: "crashed", Next: &late, IntentID: intent}); !errors.Is(err, store.ErrBlobIntentLost) {
+	if err := svc.applyObjectChange(t.Context(), store.ObjectChange{Bucket: "images", Key: "crashed", Next: &late, IntentID: intent.ID}); !errors.Is(err, store.ErrBlobIntentLost) {
 		t.Errorf("late index commit error = %v, want ErrBlobIntentLost", err)
 	}
 }
@@ -172,6 +172,7 @@ func TestConcurrentWritersAcrossInstancesLeaveExactlyOneBlob(t *testing.T) {
 		t.Fatalf("unconditional writes must both succeed: %v", err)
 	}
 	svc.Providers = provider.NewRegistry(provider.Entry(domain.ProviderKindLocal, provider.Adapter(provider.NewLocalAdapter(dataDir))))
+	drainCleanups(t, svc)
 	files := providerFiles(t, dataDir, "local")
 	if len(files) != 1 {
 		t.Fatalf("files = %q, want only the winner", files)

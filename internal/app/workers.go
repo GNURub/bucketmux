@@ -20,8 +20,10 @@ type durableWorker struct {
 	heartbeatInterval time.Duration
 	staleAfter        time.Duration
 	wake              <-chan struct{}
-	recover           func(context.Context, time.Time) error
-	claim             func(context.Context) (durableWorkItem, bool, error)
+	// settle delays the work of a wake-up so that further ones join it.
+	settle  time.Duration
+	recover func(context.Context, time.Time) error
+	claim   func(context.Context) (durableWorkItem, bool, error)
 }
 
 type workerRuntimeState struct {
@@ -94,6 +96,13 @@ func (s *Service) runDurableWorker(ctx context.Context, worker durableWorker) {
 		case <-ticker.C:
 			process()
 		case <-worker.wake:
+			if worker.settle > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(worker.settle):
+				}
+			}
 			process()
 		}
 	}

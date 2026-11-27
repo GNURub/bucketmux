@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,9 +43,23 @@ type ObjectChange struct {
 	RemoveTrash      *domain.TrashRecord
 	// ReplicaTargets receive a pending replica of Next.
 	ReplicaTargets []string
-	// IntentID is the write intent of the blob of Next.
+	// IntentID is the write intent of the blob of Next. Consuming it proves
+	// that no cleanup claimed the blob, so it needs no renewal before this.
 	IntentID string
+	// Reservation is the capacity reservation of the blob of Next. Committing
+	// it with the index change counts the bytes exactly when they are indexed.
+	Reservation *ReservationCommit
 }
+
+// ReservationCommit turns a capacity reservation into Bytes of provider usage.
+type ReservationCommit struct {
+	ID    string
+	Bytes int64
+}
+
+// ErrReservationLost reports that a capacity reservation expired before the
+// commit of its upload.
+var ErrReservationLost = errors.New("provider capacity reservation expired before the index commit")
 
 // ApplyObjectChange applies change in one transaction. It returns the IDs of the
 // cleanups it enqueued.
@@ -125,7 +140,18 @@ func (s *Store) ApplyObjectChange(ctx context.Context, change ObjectChange) ([]s
 			}
 		}
 		var err error
-		cleanups, err = s.releaseBlobs(ctx, tx, released)
+		if cleanups, err = s.releaseBlobs(ctx, tx, released); err != nil {
+			return err
+		}
+		if change.Reservation == nil {
+			return nil
+		}
+		// Last, so that the provider row, which every upload updates, stays
+		// locked as briefly as possible.
+		err = s.commitReservation(ctx, tx, change.Reservation.ID, change.Reservation.Bytes)
+		if errors.Is(err, ErrNotFound) {
+			return ErrReservationLost
+		}
 		return err
 	})
 	if err != nil {
@@ -382,6 +408,8 @@ func (s *Store) RemoveObjectReplica(ctx context.Context, bucket, key, providerID
 
 // releaseBlobs enqueues a cleanup for each blob that lost a reference.
 func (s *Store) releaseBlobs(ctx context.Context, tx *sql.Tx, records []domain.ObjectRecord) ([]string, error) {
+	// Every transaction that locks several cleanup rows takes them in ID order.
+	records = slices.SortedStableFunc(slices.Values(records), func(a, b domain.ObjectRecord) int { return strings.Compare(blobCleanupID(a), blobCleanupID(b)) })
 	var cleanups []string
 	for _, record := range records {
 		if record.RemoteKey == "" {

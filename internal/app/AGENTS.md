@@ -29,11 +29,16 @@
 - Hook delivery is at-least-once. Receivers can deduplicate with `X-BucketMux-Delivery-ID`; never launch hook goroutines outside the tracked worker lifecycle.
 - `PutObject` chooses a primary provider through `Router.Choose`, writes to the provider first, then indexes in `Store`.
 - Every physical write goes through `writeBlob`, which generates a unique key (`provider.NewBlobKey`) and records a write intent that the index commit must consume.
+- Delete providers through `Service.DeleteProvider`, which runs their due cleanups first.
 - Index changes go through `Store.ApplyObjectChange`, `RelocateObject` or `CommitObjectReplica`: compare-and-swap on the object generation, with blob releases enqueued in the same transaction. A content change gets a new generation; relocating content (move, repair) keeps it.
 - Background jobs update only the columns they own, conditional on the generation they read (`SetObjectReplicaStatus`, `UpdateObjectReplicaState`, `PutCurrentObjectAttributes`).
 - Attribute changes go through `rewriteObjectAttributes`, which rewrites the current and version rows under their row locks, keeps each row's metadata and tags, and applies the strongest lock state to both. Plugin patches use `PutCurrentObjectAttributes`, which updates both rows too. `preserveAsVersion` writes nothing; commit its `VersionRefresh` with the index change.
 - Background expiry passes `DeleteObjectOptions.Expected` and `ModifiedBefore`, and skips on `ErrExpectationFailed`.
-- `writeBlob` renews its intent while uploading, requeues a cleanup when the intent was lost, and schedules a second delete after an ambiguous remote failure.
+- `uploadBlob` renews its intent while uploading, renews it again after the upload only when it is no longer fresh, and schedules a second delete after an ambiguous remote failure. Whatever consumes an intent checks it atomically and fails with `ErrBlobIntentLost`.
+- `PutObject` has two write transactions: `ReserveProviderCapacityForBlob` (reservation plus intent) and `ApplyObjectChange` with `IntentID` and `Reservation` (index plus quota). `hotpath_test.go` enforces the budget of PUT and DELETE.
+- `applyObjectChange` does not delete blobs: it wakes the cleanup worker. Tests that expect physical removal, or that assert a blob survived, call `RunDueBlobCleanups` first; it also waits for the running batch.
+- Call `discardBlob` only when the commit did not report success; it reschedules the cleanup of a lost intent.
+- Reserve through `reserveCapacity`, which runs pending cleanups before accepting a refusal.
 - `CompleteMultipartUpload` verifies `CompletionChecks` and part digests while assembling; the failure replaces `io.EOF`, so nothing is committed.
 - Compare client conditions (`If-Match`, copy conditions) with `ClientETag()`, and send it in hooks and notifications. Integrity checks use `ChecksumSHA256`.
 - Reads served by a provider or replica go through `asIndexed`, so every read path reports the indexed ETag, headers, size and dates.
