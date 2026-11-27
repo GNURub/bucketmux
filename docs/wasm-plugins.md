@@ -10,6 +10,7 @@ This design is suitable for thumbnails, manifests, metadata extraction, determin
 - Every module receives a fixed linear-memory ceiling.
 - No host environment variables, network sockets, subprocesses, host clocks, or host filesystem are inherited.
 - `/input` is a read-only preopen containing only `object`.
+- Guests cannot create symbolic or hard links in any mount, and `/input` rejects every operation that creates, truncates or modifies a file.
 - `/output` is a fresh per-job directory. Results must declare every regular file they wrote; traversal, absolute paths, symlinks, undeclared files, excess aggregate size, and more than 32 outputs are rejected.
 - Standard output is capped at 1 MiB and must be exactly one ABI result. Standard error is capped at 64 KiB.
 - Imports are restricted to `wasi_snapshot_preview1` and AssemblyScript's inert `env.abort`, `env.trace`, and `env.seed` helpers.

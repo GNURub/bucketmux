@@ -66,7 +66,11 @@ func (e *Execution) OpenDerived(relativePath string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(path)
+	name, err := filepath.Rel(e.OutputDir, path)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenInRoot(e.OutputDir, name)
 }
 
 func (r *Runtime) Validate(ctx context.Context, module []byte, plugin domain.WASMPlugin) error {
@@ -164,6 +168,10 @@ func (r *Runtime) Execute(ctx context.Context, module []byte, plugin domain.WASM
 	if _, err := assemblyscript.Instantiate(runCtx, runtime); err != nil {
 		return fail(fmt.Errorf("instantiate AssemblyScript imports: %w", err))
 	}
+	mounts, err := sandboxMounts(inputDir, execution.OutputDir)
+	if err != nil {
+		return fail(err)
+	}
 	stdout := newLimitedBuffer(maxResultJSONBytes)
 	stderr := newLimitedBuffer(maxStderrBytes)
 	moduleConfig := wazero.NewModuleConfig().
@@ -172,9 +180,7 @@ func (r *Runtime) Execute(ctx context.Context, module []byte, plugin domain.WASM
 		WithStdin(bytes.NewReader(requestJSON)).
 		WithStdout(stdout).
 		WithStderr(stderr).
-		WithFSConfig(wazero.NewFSConfig().
-			WithReadOnlyDirMount(inputDir, "/input").
-			WithDirMount(execution.OutputDir, "/output"))
+		WithFSConfig(mounts)
 	_, err = runtime.InstantiateModule(runCtx, compiled, moduleConfig)
 	if err != nil {
 		var exitErr *sys.ExitError
