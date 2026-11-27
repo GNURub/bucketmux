@@ -74,22 +74,18 @@ LIMIT 1000`)
 		if len(pending) == 0 {
 			return nil
 		}
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		for _, item := range pending {
-			values, err := decodeFloat32Vector(item.blob, item.profile.Dimensions)
-			if err != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("decode turso vector backfill %s: %w", item.id, err)
+		if err := s.inTx(ctx, func(tx *sql.Tx) error {
+			for _, item := range pending {
+				values, err := decodeFloat32Vector(item.blob, item.profile.Dimensions)
+				if err != nil {
+					return fmt.Errorf("decode turso vector backfill %s: %w", item.id, err)
+				}
+				if err := insertTursoVector(ctx, tx, item.id, item.bucket, item.key, item.profile, values); err != nil {
+					return err
+				}
 			}
-			if err := insertTursoVector(ctx, tx, item.id, item.bucket, item.key, item.profile, values); err != nil {
-				_ = tx.Rollback()
-				return err
-			}
-		}
-		if err := tx.Commit(); err != nil {
+			return nil
+		}); err != nil {
 			return fmt.Errorf("commit turso vector backfill: %w", err)
 		}
 	}

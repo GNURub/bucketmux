@@ -338,11 +338,11 @@ func (s *Store) BlobReferences(ctx context.Context, remoteKeys []string, aliasSe
 }
 
 func (s *Store) inTx(ctx context.Context, apply func(*sql.Tx) error) error {
-	tx, err := s.begin(ctx)
+	tx, end, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer end()
 	if err := apply(tx); err != nil {
 		return err
 	}

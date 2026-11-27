@@ -52,6 +52,9 @@
 - Lock the current `objects` row before version rows.
 - Do not remove a row that references a blob without enqueueing its cleanup in the same transaction.
 - Start write transactions with `s.begin` or `s.inTx` so that `WriteTransactions` counts them; the hot paths have a tested budget.
+- Write only through `s.exec`, `s.inTx` or `s.begin` (and `defer end()`): they queue on `writeGate`, because a writer blocked inside the Turso driver busy-spins. Never call one of them while a write transaction is open (including from a callback run inside it) or with `*sql.Rows` still open: the first waits for itself until the busy timeout, the second keeps a pooled reader connection busy while it queues, which starves readers.
+- Open every Turso pool with `newTursoDB`, never `sql.Open("turso", ...)`. tursogo rechecks the context after a statement ran, so a context ending then leaves `BEGIN`'s transaction open (later writes are acknowledged and lost) or reports a committed write as failed. `tursoConn` checks it only before a statement starts and discards connections whose transaction state is unknown. Do not hand-write `BEGIN` or `SAVEPOINT`; use `s.begin`.
+- Do not use `:memory:` with Turso: every connection gets its own database, and `openTurso` rejects it.
 - Lock `blob_cleanups` rows before `provider_accounts` rows, and several rows of either table in ID order. `ApplyObjectChange` commits its reservation last.
 - Start transactions with a write to avoid read-to-write upgrades.
 - Do not use Postgres-only SQL unless Turso compatibility is intentionally changed everywhere.

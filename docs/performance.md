@@ -21,6 +21,22 @@ BucketMux initializes Turso in WAL mode and applies `synchronous=NORMAL`, foreig
 
 The default connection pool is four open and four idle connections. Turso can serve concurrent reads, but conflicting writes are serialized by the database. A larger pool can therefore add scheduling and lock contention without improving a mixed S3 workload. Four is a conservative default, not a hard limit: measure with the production workload before changing it.
 
+BucketMux opens one more connection, outside this pool, for writes.
+
+## One writer at a time
+
+The embedded database has one writer. A writer that finds it locked waits inside the Go driver, which retries in a loop: in a test, three blocked writers used 1.5 CPU seconds in 500 ms, held pooled connections that readers needed, and did not stop when their request was canceled. BucketMux therefore queues the writers of its process before they reach the engine, in arrival order, where waiting costs no CPU:
+
+- a queued write stops when its request is canceled;
+- it waits at most 5 seconds, the same bound as the busy timeout, and then fails with the same busy error;
+- queued writes hold no connection, and the writer whose turn it is has its own, so neither reads nor writes wait for the other for a connection.
+
+The queue orders only the writers of one process, which is all there can be: the engine locks the database file, so a second process fails to open it with a locking error instead of waiting. PostgreSQL is not affected.
+
+A canceled request stops a statement only before it starts. A started statement runs to its end, so its reported result is what the database did.
+
+An in-memory database (`:memory:`) is rejected at startup, because every connection would open a separate one.
+
 Use Postgres rather than opening one embedded database file from multiple BucketMux processes. Postgres is the supported backend for multi-instance deployments and higher metadata-write concurrency.
 
 ## Upload data path
@@ -60,7 +76,7 @@ The budget holds only for a **basic bucket**: no versioning, no trash, no replic
 | PUT (new key or unversioned overwrite) | 2: capacity reservation with the blob write intent, then the index change with the quota commit |
 | DELETE | 1: the index change, which also records the physical cleanup |
 
-Fewer write transactions do not mean the latency regression is gone. Latency is lower than before this budget was introduced, at matching CPU clock speed, but it **has not returned to the previous release**.
+Neither this budget nor the writer queue brings performance back to the previous release; see [Measured against the previous release](#measured-against-the-previous-release).
 
 The write intent is durable before any byte is uploaded. It is renewed while a long upload runs, and the index commit consumes it, which fails if the cleanup worker claimed it meanwhile.
 
@@ -105,6 +121,36 @@ K6_VUS=50 K6_DURATION=2m make test-k6
 ```
 
 The checked-in thresholds are regression guards for a local gateway, not production capacity claims. Test again with the intended disks, object sizes, network providers, replication policy, plugins, and encryption settings.
+
+### Measured against the previous release
+
+This release is **slower than the previous one** (`9127a8c`). The figures come from one laptop (8 logical CPUs, k6 2.2.0 on the same machine, which saturated the CPU), with the load of `make test-k6`, 10 virtual users, 20 s and `/dev/shm`. Three builds ran interleaved in five mirrored (ABBA) rounds, 10 runs each: the previous release, the release candidate without the writer queue (`b3e4b0d`) and the same with it. All 30 runs passed the thresholds without errors.
+
+Each ratio is the median of the five per-round ratios:
+
+| Measure | Without the queue / previous | With the queue / previous | With / without the queue |
+|---|---|---|---|
+| Operations per second (higher is better) | 0.71 | 0.82 | 1.20 |
+| Server CPU per operation | 1.41 | 1.32 | 0.93 |
+| p95 PUT | 1.72 | 1.27 | 0.69 |
+| p95 GET | 1.56 | 1.24 | 0.77 |
+| p95 HEAD | 1.61 | 1.23 | 0.74 |
+| p95 DELETE | 1.69 | 1.22 | 0.68 |
+| p95 LIST | 1.31 | 1.49 | 1.03 |
+
+The queue did not improve p95 LIST: four rounds put it between 1.00 and 1.05 of the build without it, and one at 1.43. The laptop changed CPU speed between runs, by about 1.4x, so single runs and absolute numbers are not comparable; only the interleaved ratios are.
+
+Without concurrency (one client, one request at a time) the queue changes nothing, and the server CPU per request shows what the new guarantees cost:
+
+| Request | Previous release | This release | What it additionally does |
+|---|---|---|---|
+| GET of 4 KiB | 0.603 ms | 0.67 ms | reads four more columns |
+| HEAD | 0.587 ms | 0.64 ms | reads four more columns |
+| LIST of 100 keys | 3.067 ms | 4.0 ms | reads those four columns for each key; they hold the generation, client ETag and headers |
+| PUT of 4 KiB | 2.420 ms | 2.9–3.0 ms | durable write intent and compare-and-swap commit |
+| DELETE, with its cleanup | 1.347 ms | 3.7 ms | compare-and-swap, durable cleanup record, and a worker that checks that nothing references the blob before deleting it |
+
+Weighted by the request mix of the load test, this is about 1.35x the CPU of the previous release, in line with the 1.32x measured under load. DELETE accounts for about half of the difference and LIST for about a fifth. PostgreSQL was not benchmarked.
 
 GitHub Actions places only the k6 working directory on `/dev/shm`. This removes hosted-runner disk and `fsync` variance from the strict gateway regression gate; the local-provider test suite still exercises synchronized disk commits. Running `make test-k6` normally continues to use `${TMPDIR:-/tmp}` unless `K6_WORK_ROOT` is explicitly set.
 

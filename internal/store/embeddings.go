@@ -41,11 +41,11 @@ func (s *Store) ReplaceObjectEmbeddings(ctx context.Context, object domain.Objec
 			return fmt.Errorf("embedding %d: %w", i, err)
 		}
 	}
-	tx, err := s.begin(ctx)
+	tx, end, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer end()
 	// This conditional no-op write both verifies the immutable generation and
 	// serializes it against concurrent overwrites before replacing vectors.
 	// A check performed only by the caller would leave a TOCTOU window.

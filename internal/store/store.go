@@ -30,22 +30,39 @@ const (
 )
 
 type Store struct {
-	db            *sql.DB
+	db *sql.DB
+	// writer runs every write made after Open. For the embedded database it is a
+	// connection of its own; for PostgreSQL it is db.
+	writer        *sql.DB
 	dialect       dialect
 	vectorBackend string
 	vectorConfig  config.VectorSearchConfig
 	// writes counts write transactions, the dominant cost of the hot paths.
 	writes atomic.Uint64
+	// writeGate queues the writers of the embedded database; nil for PostgreSQL.
+	writeGate *writeGate
 }
 
 // WriteTransactions returns how many write transactions, explicit or
 // autocommit, this store has started.
 func (s *Store) WriteTransactions() uint64 { return s.writes.Load() }
 
-// begin starts a write transaction.
-func (s *Store) begin(ctx context.Context) (*sql.Tx, error) {
+// begin starts a write transaction. The caller must defer end, which rolls back
+// what was not committed and lets the next writer in.
+func (s *Store) begin(ctx context.Context) (tx *sql.Tx, end func(), err error) {
 	s.writes.Add(1)
-	return s.db.BeginTx(ctx, nil)
+	leave, err := s.writeGate.enter(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if tx, err = s.writer.BeginTx(ctx, nil); err != nil {
+		leave()
+		return nil, nil, err
+	}
+	return tx, func() {
+		defer leave()
+		_ = tx.Rollback()
+	}, nil
 }
 
 func Open(path string) (*Store, error) {
@@ -84,7 +101,13 @@ func openTurso(path string, maxOpenConns, maxIdleConns int) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("turso database path is required")
 	}
-	db, err := newTursoDB(path + "?_busy_timeout=5000")
+	if name, _, _ := strings.Cut(path, "?"); name == ":memory:" {
+		// The writer and every pooled reader would each get an empty database,
+		// and the index would not survive a discarded connection.
+		return nil, errors.New("turso: in-memory databases are not supported; configure a file path")
+	}
+	dsn := fmt.Sprintf("%s?_busy_timeout=%d", path, tursoBusyTimeout.Milliseconds())
+	db, err := newTursoDB(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open turso: %w", err)
 	}
@@ -98,26 +121,35 @@ func openTurso(path string, maxOpenConns, maxIdleConns int) (*Store, error) {
 	}
 	db.SetMaxOpenConns(maxOpenConns)
 	db.SetMaxIdleConns(maxIdleConns)
-	s := &Store{db: db, dialect: dialectTurso, vectorBackend: "turso-native"}
-	if err := db.PingContext(context.Background()); err != nil {
+	// The one writer whose turn it is must not queue behind readers for a
+	// connection, so it has its own, in addition to the configured pool.
+	writer, err := newTursoDB(dsn)
+	if err != nil {
 		_ = db.Close()
+		return nil, fmt.Errorf("open turso writer: %w", err)
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+	s := &Store{db: db, writer: writer, dialect: dialectTurso, vectorBackend: "turso-native", writeGate: newWriteGate(tursoBusyTimeout)}
+	if err := db.PingContext(context.Background()); err != nil {
+		_ = s.Close()
 		return nil, fmt.Errorf("ping turso: %w", err)
 	}
 	var journalMode string
 	if err := db.QueryRowContext(context.Background(), `PRAGMA journal_mode = WAL`).Scan(&journalMode); err != nil {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, fmt.Errorf("enable turso WAL journal: %w", err)
 	}
 	if !strings.EqualFold(journalMode, "wal") {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, fmt.Errorf("enable turso WAL journal: database selected %q", journalMode)
 	}
 	if err := s.migrate(context.Background()); err != nil {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, err
 	}
 	if err := s.configureTursoVectors(context.Background()); err != nil {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
@@ -139,7 +171,7 @@ func openPostgres(cfg config.PostgresStoreConfig, vectorConfig config.VectorSear
 		db.SetMaxIdleConns(cfg.MaxIdleConns)
 	}
 	normalizeVectorConfig(&vectorConfig)
-	s := &Store{db: db, dialect: dialectPostgres, vectorBackend: "exact", vectorConfig: vectorConfig}
+	s := &Store{db: db, writer: db, dialect: dialectPostgres, vectorBackend: "exact", vectorConfig: vectorConfig}
 	if err := db.PingContext(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
@@ -155,7 +187,12 @@ func openPostgres(cfg config.PostgresStoreConfig, vectorConfig config.VectorSear
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.writer == s.db {
+		return s.db.Close()
+	}
+	return errors.Join(s.writer.Close(), s.db.Close())
+}
 
 func (s *Store) Ping(ctx context.Context) error {
 	return s.db.PingContext(ctx)
@@ -163,7 +200,12 @@ func (s *Store) Ping(ctx context.Context) error {
 
 func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	s.writes.Add(1)
-	return s.db.ExecContext(ctx, s.rebind(query), args...)
+	leave, err := s.writeGate.enter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	return s.writer.ExecContext(ctx, s.rebind(query), args...)
 }
 
 func (s *Store) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {

@@ -36,11 +36,11 @@ func (s *Store) ReserveProviderCapacityForBlob(ctx context.Context, reservation 
 		monthlyLimitBytes = 0
 	}
 
-	tx, err := s.begin(ctx)
+	tx, end, err := s.begin(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer end()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE provider_accounts SET monthly_uploaded_bytes = 0, monthly_period = ? WHERE id = ? AND monthly_period <> ?`), period, reservation.ProviderAccountID, period); err != nil {
 		return false, err
@@ -125,11 +125,11 @@ WHERE id = (SELECT provider_account_id FROM provider_reservations WHERE id = ?)
 }
 
 func (s *Store) ReleaseProviderReservation(ctx context.Context, reservationID string) error {
-	tx, err := s.begin(ctx)
+	tx, end, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer end()
 	result, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE provider_accounts SET
   reserved_bytes = CASE
@@ -156,11 +156,11 @@ WHERE id = (SELECT provider_account_id FROM provider_reservations WHERE id = ?)
 }
 
 func (s *Store) RecoverExpiredProviderReservations(ctx context.Context, before time.Time) (int64, error) {
-	tx, err := s.begin(ctx)
+	tx, end, err := s.begin(ctx)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer end()
 	// Concurrent instances can be at slightly different points in startup.
 	// Take the same transaction-scoped advisory lock as schema migration before
 	// touching both quota tables, so recovery cannot deadlock with ALTER TABLE.

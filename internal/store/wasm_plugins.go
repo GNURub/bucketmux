@@ -94,11 +94,11 @@ func (s *Store) ListWASMPlugins(ctx context.Context, enabledOnly bool) ([]domain
 }
 
 func (s *Store) DeleteWASMPlugin(ctx context.Context, id string) error {
-	tx, err := s.begin(ctx)
+	tx, end, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer end()
 	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM object_embeddings WHERE plugin_id = ?`), id); err != nil {
 		return err
 	}

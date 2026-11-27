@@ -7,11 +7,11 @@ import (
 )
 
 func (s *Store) ReplaceBucketNotifications(ctx context.Context, bucket string, notifications []domain.BucketNotification) error {
-	tx, err := s.begin(ctx)
+	tx, end, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer end()
 	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM bucket_notifications WHERE bucket = ?`), bucket); err != nil {
 		return err
 	}

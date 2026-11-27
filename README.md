@@ -424,7 +424,7 @@ Common environment variables:
 | `ADMIN_OIDC_SESSION_HOURS` | Encrypted admin session duration. Defaults to 8 hours. |
 | `STORE_KIND` | `sqlite` or `postgres`. The `sqlite` backend is executed by Turso Database. |
 | `SQLITE_PATH` | Embedded SQLite-compatible database path. Existing SQLite files are supported. |
-| `SQLITE_MAX_OPEN_CONNS` | Maximum open connections for the embedded backend. Defaults to `4`; higher values can reduce mixed-workload throughput because Turso serializes conflicting writes. |
+| `SQLITE_MAX_OPEN_CONNS` | Maximum open connections for the embedded backend. Defaults to `4`; higher values can reduce mixed-workload throughput because Turso serializes conflicting writes. Writes use one more connection outside this pool. |
 | `SQLITE_MAX_IDLE_CONNS` | Maximum idle connections for the embedded backend. Defaults to `4`. |
 | `POSTGRES_DSN` | Postgres connection string. |
 | `POSTGRES_MAX_OPEN_CONNS` | Max open Postgres connections. |
