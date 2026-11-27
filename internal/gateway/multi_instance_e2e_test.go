@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gnurub/bucketmux/internal/app"
+
 	"github.com/gnurub/bucketmux/internal/config"
 )
 
@@ -117,6 +119,8 @@ func TestMultiInstanceUserJourneys(t *testing.T) {
 	})
 
 	t.Run("multipart remains sticky through the load balancer", func(t *testing.T) {
+		// Every part but the last must reach the S3 minimum size.
+		firstPart := "hello from " + strings.Repeat(" ", int(app.S3MinMultipartPartBytes))
 		created := doMultiInstanceGatewayRequest(t, http.MethodPost, proxy+"/images/"+multipartKey+"?uploads", "", map[string]string{"Content-Type": "text/plain"})
 		requireMiniStackStatus(t, created, http.StatusOK)
 		stickyUpstream := created.Header.Get("X-BucketMux-Upstream")
@@ -128,7 +132,7 @@ func TestMultiInstanceUserJourneys(t *testing.T) {
 			t.Fatalf("decode multipart creation: upload=%+v error=%v body=%q", upload, err, created.Body)
 		}
 
-		part1 := doMultiInstanceGatewayRequest(t, http.MethodPut, proxy+"/images/"+multipartKey+"?partNumber=1&uploadId="+url.QueryEscape(upload.UploadID), "hello from ", nil)
+		part1 := doMultiInstanceGatewayRequest(t, http.MethodPut, proxy+"/images/"+multipartKey+"?partNumber=1&uploadId="+url.QueryEscape(upload.UploadID), firstPart, nil)
 		requireMiniStackStatus(t, part1, http.StatusOK)
 		requireStickyUpstream(t, part1, stickyUpstream)
 		part2 := doMultiInstanceGatewayRequest(t, http.MethodPut, proxy+"/images/"+multipartKey+"?partNumber=2&uploadId="+url.QueryEscape(upload.UploadID), "sticky multipart", nil)
@@ -149,7 +153,7 @@ func TestMultiInstanceUserJourneys(t *testing.T) {
 
 		get := doMultiInstanceGatewayRequest(t, http.MethodGet, instanceB+"/images/"+multipartKey, "", nil)
 		requireMiniStackStatus(t, get, http.StatusOK)
-		if get.Body != "hello from sticky multipart" {
+		if get.Body != firstPart+"sticky multipart" {
 			t.Fatalf("multipart content through instance B = %q", get.Body)
 		}
 	})

@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,18 +18,27 @@ import (
 	"github.com/gnurub/bucketmux/internal/domain"
 )
 
+// The wire protocol follows the official @vercel/blob SDK, version 2.9.0.
 const (
 	defaultVercelBlobAPIURL = "https://vercel.com/api/blob"
-	vercelBlobAPIVersion    = "12"
+	vercelBlobAPIVersion    = "13"
 	maxVercelBlobPathLength = 950
+	vercelBlobHostSuffix    = ".blob.vercel-storage.com"
+
+	vercelAccessPrivate = "private"
+	vercelAccessPublic  = "public"
 )
+
+// vercelMultipart uses the 8 MiB parts of the SDK; parts but the last are at
+// least 5 MiB.
+var vercelMultipart = multipartPlan{defaultThreshold: 100 << 20, maxSingle: 4 << 30, defaultPartSize: 8 << 20, maxPartSize: 4 << 30, maxParts: 10000}
 
 type VercelBlobAdapter struct {
 	client *http.Client
 }
 
 func NewVercelBlobAdapter() *VercelBlobAdapter {
-	return &VercelBlobAdapter{client: &http.Client{Timeout: 5 * time.Minute}}
+	return &VercelBlobAdapter{client: &http.Client{Transport: newTransport()}}
 }
 
 func (a *VercelBlobAdapter) Put(ctx context.Context, account domain.ProviderAccount, input domain.PutObjectInput, body io.Reader) (domain.StoredObject, error) {
@@ -34,111 +46,253 @@ func (a *VercelBlobAdapter) Put(ctx context.Context, account domain.ProviderAcco
 	if err != nil {
 		return domain.StoredObject{}, err
 	}
-	endpoint, err := vercelBlobAPIURL(account, "/")
+	access, err := vercelBlobAccess(account)
 	if err != nil {
-		return domain.StoredObject{}, err
+		return domain.StoredObject{}, &Error{Op: "put vercel blob object", Kind: FailurePermanent, Err: err}
 	}
-	endpoint.RawQuery = url.Values{"pathname": []string{remoteKey}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint.String(), body)
-	if err != nil {
-		return domain.StoredObject{}, err
+	headers := map[string]string{
+		"X-Vercel-Blob-Access": access,
+		"X-Add-Random-Suffix":  "0",
+		"X-Allow-Overwrite":    "1",
 	}
-	if input.Size >= 0 {
-		req.ContentLength = input.Size
-		req.Header.Set("X-Content-Length", strconv.FormatInt(input.Size, 10))
-	}
-	setVercelBlobAuthHeaders(req, account)
-	req.Header.Set("X-Vercel-Blob-Access", vercelBlobAccess(account))
-	req.Header.Set("X-Add-Random-Suffix", "0")
-	req.Header.Set("X-Allow-Overwrite", "1")
 	if input.ContentType != "" {
-		req.Header.Set("X-Content-Type", input.ContentType)
+		headers["X-Content-Type"] = input.ContentType
 	}
 	if cacheMaxAge := strings.TrimSpace(account.Settings["cache_control_max_age"]); cacheMaxAge != "" {
-		req.Header.Set("X-Cache-Control-Max-Age", cacheMaxAge)
+		headers["X-Cache-Control-Max-Age"] = cacheMaxAge
 	}
-	res, err := a.client.Do(req)
+	partSize, err := vercelMultipart.partSize(account, input.Size)
 	if err != nil {
-		return domain.StoredObject{}, fmt.Errorf("put vercel blob object: %w", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return domain.StoredObject{}, fmt.Errorf("put vercel blob object failed: status=%d body=%s", res.StatusCode, strings.TrimSpace(string(body)))
+		return domain.StoredObject{}, err
 	}
 	var decoded vercelBlobPutResponse
-	if err := json.NewDecoder(res.Body).Decode(&decoded); err != nil {
-		return domain.StoredObject{}, fmt.Errorf("decode vercel blob put response: %w", err)
+	if partSize > 0 {
+		err = a.putMultipart(ctx, account, remoteKey, headers, input.Size, partSize, body, &decoded)
+	} else {
+		err = a.putSingle(ctx, account, remoteKey, headers, input.Size, body, &decoded)
+	}
+	if err != nil {
+		return domain.StoredObject{}, err
 	}
 	if decoded.Pathname != "" {
 		remoteKey = decoded.Pathname
-	}
-	contentType := decoded.ContentType
-	if contentType == "" {
-		contentType = input.ContentType
-	}
-	etag := decoded.ETag
-	if etag == "" {
-		etag = `"vercel-blob"`
 	}
 	return domain.StoredObject{
 		ProviderAccountID: account.ID,
 		RemoteBucket:      account.Bucket,
 		RemoteKey:         remoteKey,
 		Size:              input.Size,
-		ContentType:       contentType,
-		ETag:              etag,
+		ContentType:       firstNonEmpty(decoded.ContentType, input.ContentType),
+		ETag:              firstNonEmpty(decoded.ETag, `"vercel-blob"`),
 	}, nil
 }
 
+// apiRequest builds a Blob API request for pathname.
+func (a *VercelBlobAdapter) apiRequest(ctx context.Context, account domain.ProviderAccount, method, suffix string, query url.Values, headers map[string]string) (*http.Request, error) {
+	endpoint, err := vercelBlobAPIURL(account, suffix)
+	if err != nil {
+		return nil, err
+	}
+	endpoint.RawQuery = query.Encode()
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	setVercelBlobAuthHeaders(req, account)
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	return req, nil
+}
+
+// decodeVercelResponse consumes the response of a Blob API request.
+func decodeVercelResponse(op string, res *http.Response, result any) error {
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return vercelBlobError(op, res)
+	}
+	if result == nil {
+		return nil
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(result); err != nil {
+		return &Error{Op: op, Kind: FailureUnavailable, Err: fmt.Errorf("decode response: %w", err)}
+	}
+	return nil
+}
+
+// upload sends object content to the Blob API.
+func (a *VercelBlobAdapter) upload(account domain.ProviderAccount, op string, req *http.Request, body io.Reader, size int64, result any) error {
+	setUploadBody(req, body, size)
+	if size >= 0 {
+		req.Header.Set("X-Content-Length", strconv.FormatInt(size, 10))
+	}
+	res, err := sendTransfer(a.client, req, account)
+	if err != nil {
+		return &Error{Op: op, Kind: FailureUnavailable, Err: err}
+	}
+	return decodeVercelResponse(op, res, result)
+}
+
+// control performs a request without object content, within a deadline.
+func (a *VercelBlobAdapter) control(account domain.ProviderAccount, op string, req *http.Request, result any) error {
+	ctx, cancel := controlContext(req.Context(), account)
+	defer cancel()
+	res, err := a.client.Do(req.WithContext(ctx))
+	if err != nil {
+		return &Error{Op: op, Kind: FailureUnavailable, Err: err}
+	}
+	return decodeVercelResponse(op, res, result)
+}
+
+func (a *VercelBlobAdapter) putSingle(ctx context.Context, account domain.ProviderAccount, pathname string, headers map[string]string, size int64, body io.Reader, result *vercelBlobPutResponse) error {
+	req, err := a.apiRequest(ctx, account, http.MethodPut, "/", url.Values{"pathname": {pathname}}, headers)
+	if err != nil {
+		return err
+	}
+	return a.upload(account, "put vercel blob object", req, body, size, result)
+}
+
+type vercelCompletedPart struct {
+	ETag       string `json:"etag"`
+	PartNumber int    `json:"partNumber"`
+}
+
+// putMultipart uploads one blob in parts. The protocol has no abort request, so
+// an upload that is never completed is left for Vercel to expire.
+func (a *VercelBlobAdapter) putMultipart(ctx context.Context, account domain.ProviderAccount, pathname string, headers map[string]string, size, partSize int64, body io.Reader, result *vercelBlobPutResponse) error {
+	request := func(action string, extra map[string]string) (*http.Request, error) {
+		merged := maps.Clone(headers)
+		merged["X-Mpu-Action"] = action
+		maps.Copy(merged, extra)
+		return a.apiRequest(ctx, account, http.MethodPost, "/mpu", url.Values{"pathname": {pathname}}, merged)
+	}
+	create, err := request("create", nil)
+	if err != nil {
+		return err
+	}
+	var created struct {
+		Key      string `json:"key"`
+		UploadID string `json:"uploadId"`
+	}
+	if err := a.control(account, "create vercel blob multipart upload", create, &created); err != nil {
+		return err
+	}
+	if created.Key == "" || created.UploadID == "" {
+		return &Error{Op: "create vercel blob multipart upload", Kind: FailureUnavailable, Err: errors.New("response has no upload ID")}
+	}
+	// The key may hold any character, so it is sent encoded as the SDK does
+	// with encodeURIComponent.
+	session := map[string]string{"X-Mpu-Upload-Id": created.UploadID, "X-Mpu-Key": strings.ReplaceAll(url.QueryEscape(created.Key), "+", "%20")}
+	var parts []vercelCompletedPart
+	err = eachPart(body, size, partSize, func(number int, part io.Reader, length int64) error {
+		extra := maps.Clone(session)
+		extra["X-Mpu-Part-Number"] = strconv.Itoa(number)
+		req, err := request("upload", extra)
+		if err != nil {
+			return err
+		}
+		var uploaded struct {
+			ETag string `json:"etag"`
+		}
+		if err := a.upload(account, "upload vercel blob part", req, part, length, &uploaded); err != nil {
+			return err
+		}
+		parts = append(parts, vercelCompletedPart{ETag: uploaded.ETag, PartNumber: number})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(parts)
+	if err != nil {
+		return err
+	}
+	extra := maps.Clone(session)
+	extra["Content-Type"] = "application/json"
+	complete, err := request("complete", extra)
+	if err != nil {
+		return err
+	}
+	return a.upload(account, "complete vercel blob multipart upload", complete, bytes.NewReader(payload), int64(len(payload)), result)
+}
+
+// vercelBlobError classifies a failed response using the error code of the
+// Blob API.
+func vercelBlobError(op string, res *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	var decoded struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &decoded)
+	failure := &Error{Op: op, StatusCode: res.StatusCode, RetryAfter: retryAfter(res.Header.Get("Retry-After")), Err: errors.New(strings.TrimSpace(string(body)))}
+	switch decoded.Error.Code {
+	case "forbidden", "store_suspended":
+		failure.Kind = FailureCredentials
+	case "store_not_found":
+		// Not a statement about one blob: it must not count as proof that a
+		// blob is missing.
+		failure.Kind, failure.StatusCode = FailureCredentials, http.StatusForbidden
+	case "not_found":
+		failure.Kind, failure.StatusCode = FailurePermanent, http.StatusNotFound
+	case "rate_limited":
+		failure.Kind = FailureThrottled
+	case "service_unavailable", "internal_server_error":
+		failure.Kind = FailureUnavailable
+	case "bad_request", "file_too_large", "content_type_not_allowed", "precondition_failed", "not_allowed":
+		failure.Kind = FailurePermanent
+	default:
+		return HTTPError(op, res, string(body))
+	}
+	return failure
+}
+
 func (a *VercelBlobAdapter) Get(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (io.ReadCloser, domain.ObjectRecord, error) {
-	endpoint, err := vercelBlobObjectURL(account, obj.RemoteKey)
+	const op = "get vercel blob object"
+	targets, err := vercelBlobReadTargets(account, obj.RemoteKey)
 	if err != nil {
 		return nil, obj, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, obj, err
+	var failure error
+	for _, target := range targets {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.url, nil)
+		if err != nil {
+			return nil, obj, err
+		}
+		if target.sendToken {
+			setVercelBlobDownloadHeaders(req, account)
+		}
+		res, err := sendTransfer(a.client, req, account)
+		if err != nil {
+			return nil, obj, &Error{Op: op, Kind: FailureUnavailable, Err: err}
+		}
+		if res.StatusCode == http.StatusOK {
+			obj.ContentType = firstNonEmpty(res.Header.Get("Content-Type"), obj.ContentType)
+			if res.ContentLength >= 0 {
+				obj.Size = res.ContentLength
+			}
+			obj.ETag = firstNonEmpty(res.Header.Get("ETag"), obj.ETag)
+			return res.Body, obj, nil
+		}
+		attempt := vercelBlobError(op, res)
+		_ = res.Body.Close()
+		// Only agreement that the blob is missing may report it as missing.
+		if failure == nil || IsNotFound(failure) {
+			failure = attempt
+		}
 	}
-	setVercelBlobDownloadHeaders(req, account)
-	res, err := a.client.Do(req)
-	if err != nil {
-		return nil, obj, fmt.Errorf("get vercel blob object: %w", err)
-	}
-	if res.StatusCode != http.StatusOK {
-		defer func() { _ = res.Body.Close() }()
-		return nil, obj, fmt.Errorf("get vercel blob object failed: status=%d", res.StatusCode)
-	}
-	obj.ContentType = firstNonEmpty(res.Header.Get("Content-Type"), obj.ContentType)
-	if res.ContentLength >= 0 {
-		obj.Size = res.ContentLength
-	}
-	obj.ETag = firstNonEmpty(res.Header.Get("ETag"), obj.ETag)
-	return res.Body, obj, nil
+	return nil, obj, failure
 }
 
 func (a *VercelBlobAdapter) Head(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (domain.ObjectRecord, error) {
-	endpoint, err := vercelBlobAPIURL(account, "/")
+	req, err := a.apiRequest(ctx, account, http.MethodGet, "/", url.Values{"url": {obj.RemoteKey}}, nil)
 	if err != nil {
 		return obj, err
-	}
-	endpoint.RawQuery = url.Values{"url": []string{obj.RemoteKey}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
-	if err != nil {
-		return obj, err
-	}
-	setVercelBlobAuthHeaders(req, account)
-	res, err := a.client.Do(req)
-	if err != nil {
-		return obj, fmt.Errorf("head vercel blob object: %w", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode != http.StatusOK {
-		return obj, fmt.Errorf("head vercel blob object failed: status=%d", res.StatusCode)
 	}
 	var decoded vercelBlobHeadResponse
-	if err := json.NewDecoder(res.Body).Decode(&decoded); err != nil {
-		return obj, fmt.Errorf("decode vercel blob head response: %w", err)
+	if err := a.control(account, "head vercel blob object", req, &decoded); err != nil {
+		return obj, err
 	}
 	if decoded.Size > 0 {
 		obj.Size = decoded.Size
@@ -149,25 +303,17 @@ func (a *VercelBlobAdapter) Head(ctx context.Context, account domain.ProviderAcc
 }
 
 func (a *VercelBlobAdapter) Delete(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) error {
-	endpoint, err := vercelBlobAPIURL(account, "/delete")
+	payload, err := json.Marshal(map[string][]string{"urls": {obj.RemoteKey}})
 	if err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(map[string][]string{"urls": {obj.RemoteKey}})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(payload))
+	req, err := a.apiRequest(ctx, account, http.MethodPost, "/delete", nil, map[string]string{"Content-Type": "application/json"})
 	if err != nil {
 		return err
 	}
-	setVercelBlobAuthHeaders(req, account)
-	req.Header.Set("Content-Type", "application/json")
-	res, err := a.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("delete vercel blob object: %w", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return fmt.Errorf("delete vercel blob object failed: status=%d body=%s", res.StatusCode, strings.TrimSpace(string(body)))
+	req.Body, req.ContentLength = io.NopCloser(bytes.NewReader(payload)), int64(len(payload))
+	if err := a.control(account, "delete vercel blob object", req, nil); err != nil && !IsNotFound(err) {
+		return err
 	}
 	return nil
 }
@@ -177,16 +323,13 @@ func (a *VercelBlobAdapter) Health(ctx context.Context, account domain.ProviderA
 	if vercelBlobToken(account) == "" {
 		return degraded(account, started, "Vercel Blob read-write token is empty")
 	}
-	endpoint, err := vercelBlobAPIURL(account, "/")
+	if _, err := vercelBlobAccess(account); err != nil {
+		return unhealthy(account, started, "%s", err.Error())
+	}
+	req, err := a.apiRequest(ctx, account, http.MethodGet, "/", url.Values{"limit": {"1"}}, nil)
 	if err != nil {
 		return unhealthy(account, started, "%s", err.Error())
 	}
-	endpoint.RawQuery = url.Values{"limit": []string{"1"}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
-	if err != nil {
-		return unhealthy(account, started, "%s", err.Error())
-	}
-	setVercelBlobAuthHeaders(req, account)
 	res, err := a.client.Do(req)
 	if err != nil {
 		return unhealthy(account, started, "Vercel Blob list probe failed: %v", err)
@@ -241,21 +384,86 @@ func vercelBlobAPIURL(account domain.ProviderAccount, suffix string) (*url.URL, 
 	return parsed, nil
 }
 
-func vercelBlobObjectURL(account domain.ProviderAccount, pathname string) (string, error) {
-	if account.Settings != nil {
-		if base := strings.TrimSpace(account.Settings["blob_base_url"]); base != "" {
-			parsed, err := url.Parse(strings.TrimRight(base, "/") + "/" + escapeBlobPath(pathname))
-			if err != nil {
-				return "", fmt.Errorf("parse vercel blob base url: %w", err)
-			}
-			return parsed.String(), nil
+// vercelStoreID keeps a store ID from changing the host it is placed in.
+var vercelStoreID = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+
+type vercelReadTarget struct {
+	url       string
+	sendToken bool
+}
+
+// vercelBlobReadTargets lists the delivery URLs of a blob in the order to try.
+// Accounts configured before private became the default have no access setting
+// and may hold a public store, so the public host is tried after the private
+// one for them.
+func vercelBlobReadTargets(account domain.ProviderAccount, pathname string) ([]vercelReadTarget, error) {
+	configured := strings.ToLower(strings.TrimSpace(account.Settings["access"]))
+	// Writes reject an invalid value; reads keep treating it as unset.
+	explicit := configured == vercelAccessPrivate || configured == vercelAccessPublic
+	// Blobs under generated keys are never overwritten. Older keys were, so a
+	// private read of one must not be served from the CDN cache.
+	cacheBypass := ""
+	if !IsGeneratedBlobKey(pathname) {
+		cacheBypass = "?cache=0"
+	}
+	if base := strings.TrimSpace(account.Settings["blob_base_url"]); base != "" {
+		parsed, err := url.Parse(strings.TrimRight(base, "/") + "/" + escapeBlobPath(pathname))
+		if err != nil {
+			return nil, fmt.Errorf("parse vercel blob base url: %w", err)
 		}
+		allowed := vercelTokenAllowed(account, parsed)
+		if configured == vercelAccessPrivate {
+			if !allowed {
+				return nil, &Error{Op: "get vercel blob object", Kind: FailurePermanent, Err: fmt.Errorf("blob_base_url host %q may not receive the token that private blobs require", parsed.Host)}
+			}
+			return []vercelReadTarget{{url: parsed.String() + cacheBypass, sendToken: true}}, nil
+		}
+		return []vercelReadTarget{{url: parsed.String(), sendToken: allowed}}, nil
 	}
 	storeID := vercelBlobStoreID(account)
-	if storeID == "" {
-		return "", fmt.Errorf("vercel blob provider %s requires settings.store_id or a token containing the store id", account.ID)
+	if !vercelStoreID.MatchString(storeID) {
+		return nil, fmt.Errorf("vercel blob provider %s requires settings.store_id or a token containing the store id", account.ID)
 	}
-	return "https://" + storeID + "." + vercelBlobAccess(account) + ".blob.vercel-storage.com/" + escapeBlobPath(pathname), nil
+	target := func(access string) vercelReadTarget {
+		address := "https://" + storeID + "." + access + vercelBlobHostSuffix + "/" + escapeBlobPath(pathname)
+		if access == vercelAccessPrivate {
+			address += cacheBypass
+		}
+		return vercelReadTarget{url: address, sendToken: true}
+	}
+	if explicit {
+		return []vercelReadTarget{target(configured)}, nil
+	}
+	return []vercelReadTarget{target(vercelAccessPrivate), target(vercelAccessPublic)}, nil
+}
+
+// vercelTokenAllowed reports whether a delivery URL may receive the token: an
+// HTTPS store host, or the origin of the configured API endpoint.
+func vercelTokenAllowed(account domain.ProviderAccount, target *url.URL) bool {
+	if target.User != nil {
+		return false
+	}
+	if target.Scheme == "https" && strings.HasSuffix(strings.ToLower(target.Hostname()), vercelBlobHostSuffix) {
+		return true
+	}
+	api, err := vercelBlobAPIURL(account, "/")
+	return err == nil && target.Scheme == api.Scheme && strings.EqualFold(target.Host, api.Host)
+}
+
+func (a *VercelBlobAdapter) Capabilities(domain.ProviderAccount) domain.ProviderCapabilities {
+	return domain.ProviderCapabilities{Limitations: []string{
+		"Verified against simulated Blob API responses only; the protocol follows the @vercel/blob SDK, which is not a published HTTP contract.",
+		"Multipart uploads cannot be aborted; incomplete uploads are left to expire.",
+		"Access must match the access of the Blob store. New uploads are private unless settings.access is public.",
+	}}
+}
+
+func (a *VercelBlobAdapter) BlobLocation(account domain.ProviderAccount, obj domain.ObjectRecord) (string, error) {
+	store := vercelBlobStoreID(account)
+	if store == "" {
+		store = account.ID
+	}
+	return "vercel://" + store + "/" + strings.Trim(obj.RemoteKey, "/"), nil
 }
 
 func vercelBlobPath(value string) (string, error) {
@@ -280,14 +488,17 @@ func escapeBlobPath(pathname string) string {
 	return strings.Join(parts, "/")
 }
 
-func vercelBlobAccess(account domain.ProviderAccount) string {
-	if account.Settings != nil {
-		access := strings.ToLower(strings.TrimSpace(account.Settings["access"]))
-		if access == "private" {
-			return "private"
-		}
+// vercelBlobAccess is the access of new blobs. It is private unless the
+// account says otherwise.
+func vercelBlobAccess(account domain.ProviderAccount) (string, error) {
+	switch value := strings.ToLower(strings.TrimSpace(account.Settings["access"])); value {
+	case "":
+		return vercelAccessPrivate, nil
+	case vercelAccessPrivate, vercelAccessPublic:
+		return value, nil
+	default:
+		return "", fmt.Errorf("vercel blob access must be private or public, not %q", value)
 	}
-	return "public"
 }
 
 func vercelBlobToken(account domain.ProviderAccount) string {
@@ -314,6 +525,9 @@ func vercelBlobStoreID(account domain.ProviderAccount) string {
 func setVercelBlobAuthHeaders(req *http.Request, account domain.ProviderAccount) {
 	req.Header.Set("Authorization", "Bearer "+vercelBlobToken(account))
 	req.Header.Set("X-Api-Version", vercelBlobAPIVersion)
+	if storeID := vercelBlobStoreID(account); storeID != "" {
+		req.Header.Set("X-Vercel-Blob-Store-Id", storeID)
+	}
 }
 
 func setVercelBlobDownloadHeaders(req *http.Request, account domain.ProviderAccount) {

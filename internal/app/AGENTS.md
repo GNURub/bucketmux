@@ -11,6 +11,7 @@
 | Service bootstrap | `service.go` | `NewService`, `Bootstrap`, adapter registration, worker startup. |
 | Object lifecycle | `service.go` | `PutObject`, `GetObject`, `HeadObject`, `DeleteObject`. |
 | Multipart business flow | `multipart.go` | Create/upload/list/complete/abort multipart records and temp parts. |
+| Physical blobs | `blobs.go` | `writeBlob`, `discardBlob`, cleanup outbox worker, reference checks. |
 | Replication queue | `replication_queue.go` | Replica statuses and worker loop. |
 | Migration jobs | `migration.go` | Copy/move job validation and worker loop. |
 | HTTP hooks | `hooks.go` | Hook validation, encrypted headers, retries, delivery worker. |
@@ -27,12 +28,26 @@
 - Long-running work must heartbeat its claimed row so another instance cannot recover it while provider I/O is still active.
 - Hook delivery is at-least-once. Receivers can deduplicate with `X-BucketMux-Delivery-ID`; never launch hook goroutines outside the tracked worker lifecycle.
 - `PutObject` chooses a primary provider through `Router.Choose`, writes to the provider first, then indexes in `Store`.
+- Every physical write goes through `writeBlob`, which generates a unique key (`provider.NewBlobKey`) and records a write intent that the index commit must consume.
+- Index changes go through `Store.ApplyObjectChange`, `RelocateObject` or `CommitObjectReplica`: compare-and-swap on the object generation, with blob releases enqueued in the same transaction. A content change gets a new generation; relocating content (move, repair) keeps it.
+- Background jobs update only the columns they own, conditional on the generation they read (`SetObjectReplicaStatus`, `UpdateObjectReplicaState`, `PutCurrentObjectAttributes`).
+- Attribute changes go through `rewriteObjectAttributes`, which rewrites the current and version rows under their row locks, keeps each row's metadata and tags, and applies the strongest lock state to both. Plugin patches use `PutCurrentObjectAttributes`, which updates both rows too. `preserveAsVersion` writes nothing; commit its `VersionRefresh` with the index change.
+- Background expiry passes `DeleteObjectOptions.Expected` and `ModifiedBefore`, and skips on `ErrExpectationFailed`.
+- `writeBlob` renews its intent while uploading, requeues a cleanup when the intent was lost, and schedules a second delete after an ambiguous remote failure.
+- `CompleteMultipartUpload` verifies `CompletionChecks` and part digests while assembling; the failure replaces `io.EOF`, so nothing is committed.
+- Compare client conditions (`If-Match`, copy conditions) with `ClientETag()`, and send it in hooks and notifications. Integrity checks use `ChecksumSHA256`.
+- Reads served by a provider or replica go through `asIndexed`, so every read path reports the indexed ETag, headers, size and dates.
+- `OpenObject` reads a selected byte range through `provider.RangeReader` when available; `ObjectContent.Partial` says whether the body is already positioned.
+- Write failures other than quota pause a provider for a limited time (`recordProviderWriteFailure`).
+- Reads never create buckets; return `ErrNoSuchBucket`. Only writes use `ensureBucket`.
 - Replication is asynchronous: primary object writes enqueue replica rows when bucket replication targets exist.
 - Multipart and replicated uploads may spool to temp files under `Config.Server.DataDir`; always clean temp files.
 - Copy migrations create `ObjectReplica`; move migrations rewrite the primary `ObjectRecord` and require confirmation.
 
 ## ANTI-PATTERNS
 
+- Do not call `Adapter.Delete` outside the blob cleanup path, and never write to an existing physical key.
+- Do not use the upserts `Store.PutObject`, `PutObjectAttributes` or `UpsertObjectReplica` for lifecycle or background changes.
 - Do not bypass `Service` from HTTP handlers for business operations unless the handler is intentionally doing store-only admin reads.
 - Do not store plaintext provider secrets or hook headers; preserve encryption via `Secrets`.
 - Do not add background work without cancellation, `workerWG`, and lease semantics.

@@ -1,6 +1,11 @@
 package domain
 
-import "time"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"time"
+)
 
 type ProviderKind string
 
@@ -72,18 +77,80 @@ type ObjectRecord struct {
 	RemoteKey         string
 	Size              int64
 	ContentType       string
-	ETag              string
+	// ETag is what the provider holding the blob reported. Adapters may rely on
+	// it, and index changes compare it.
+	ETag string
+	// S3ETag is the ETag clients see. It is empty on rows written by older
+	// releases, which keep showing ETag; use ClientETag.
+	S3ETag         string
+	ChecksumSHA256 string
+	// Headers holds the standard representation headers stored with the
+	// content, keyed by canonical name.
+	Headers        map[string]string
+	Metadata       map[string]string
+	Tags           map[string]string
+	VersionID      string
+	IsDeleteMarker bool
+	RetentionMode  string
+	RetainUntil    time.Time
+	LegalHold      bool
+	ReplicaStatus  string
+	// Generation identifies one written content of a current object. It is
+	// kept when the content moves between blobs and is empty on rows written by
+	// older releases.
+	Generation string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// ClientETag is the ETag of the object as S3 clients see it.
+func (o ObjectRecord) ClientETag() string {
+	if o.S3ETag != "" {
+		return o.S3ETag
+	}
+	// Rows of older releases kept the delivery URL of some providers here. A
+	// digest of it is stable and tells clients nothing; its length keeps them
+	// from taking it for the MD5 of the content.
+	if strings.HasPrefix(o.ETag, "http://") || strings.HasPrefix(o.ETag, "https://") {
+		digest := sha256.Sum256([]byte(o.ETag))
+		return `"` + hex.EncodeToString(digest[:]) + `"`
+	}
+	return o.ETag
+}
+
+// LastModified is when the current content of the record was written.
+func (o ObjectRecord) LastModified() time.Time {
+	if !o.UpdatedAt.IsZero() {
+		return o.UpdatedAt
+	}
+	return o.CreatedAt
+}
+
+const (
+	// BlobCleanupIntent reserves the cleanup of a blob being written.
+	BlobCleanupIntent = "intent"
+	// BlobCleanupPending marks a blob to delete once nothing references it.
+	BlobCleanupPending = "pending"
+)
+
+// BlobCleanup is a durable request to reclaim a physical blob.
+type BlobCleanup struct {
+	ID                string
+	Status            string
+	ProviderAccountID string
+	Bucket            string
+	Key               string
+	RemoteBucket      string
+	RemoteKey         string
 	ChecksumSHA256    string
-	Metadata          map[string]string
-	Tags              map[string]string
-	VersionID         string
-	IsDeleteMarker    bool
-	RetentionMode     string
-	RetainUntil       time.Time
-	LegalHold         bool
-	ReplicaStatus     string
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	// Size is the number of bytes to release from the provider usage.
+	Size          int64
+	Revision      int
+	Attempts      int
+	NextAttemptAt time.Time
+	LastError     string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type TrashRecord struct {
@@ -99,17 +166,33 @@ type PutObjectInput struct {
 	RemoteKey      string
 	Size           int64
 	ContentType    string
+	Headers        map[string]string
 	Metadata       map[string]string
 	Tags           map[string]string
 	RetentionMode  string
 	RetainUntil    time.Time
 	LegalHold      bool
 	ChecksumSHA256 string
+	// Condition makes the write conditional on the current state of the key.
+	Condition WriteCondition
+	// ETagOverride, when set, supplies the client ETag once the whole body has
+	// been read. Multipart completion uses it; other writes use the MD5.
+	ETagOverride func() string
 	// SkipWASMPipelines prevents derived objects from recursively triggering the
 	// same processing graph. It is an internal orchestration flag and is never
 	// persisted or exposed through the S3 surface.
 	SkipWASMPipelines bool
 }
+
+// WriteCondition is a precondition evaluated atomically with an object write.
+type WriteCondition struct {
+	// IfAbsent requires that no current object exists (If-None-Match: *).
+	IfAbsent bool
+	// IfMatch requires the current object to have this ETag.
+	IfMatch string
+}
+
+func (c WriteCondition) IsSet() bool { return c.IfAbsent || c.IfMatch != "" }
 
 func (p PutObjectInput) StorageKey() string {
 	if p.RemoteKey != "" {
@@ -227,12 +310,14 @@ type ObjectReplica struct {
 	ETag              string
 	ChecksumSHA256    string
 	Status            string
-	Error             string
-	Attempts          int
-	MaxAttempts       int
-	NextAttemptAt     time.Time
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	// Generation is the object generation this replica is a copy of.
+	Generation    string
+	Error         string
+	Attempts      int
+	MaxAttempts   int
+	NextAttemptAt time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type ProviderReservation struct {

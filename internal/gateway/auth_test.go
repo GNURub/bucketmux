@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -120,7 +121,15 @@ func signHeaderForTest(t *testing.T, auth *Authenticator, req *http.Request, sig
 	amzDate := signedAt.UTC().Format("20060102T150405Z")
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	// Like the AWS SDKs, sign the host and every x-amz-* header present.
+	names := []string{"host"}
+	for name := range req.Header {
+		if lower := strings.ToLower(name); strings.HasPrefix(lower, "x-amz-") {
+			names = append(names, lower)
+		}
+	}
+	slices.Sort(names)
+	signedHeaders := strings.Join(names, ";")
 	canonicalRequest, ok := auth.headerCanonicalRequest(req, signedHeaders)
 	if !ok {
 		t.Fatal("could not build canonical request")

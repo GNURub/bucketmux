@@ -11,7 +11,7 @@ import (
 )
 
 func TestAdminCLIGetAndDeclarativeApply(t *testing.T) {
-	requests := make(chan *http.Request, 2)
+	requests := make(chan *http.Request, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Clone(r.Context())
 		user, password, _ := r.BasicAuth()
@@ -20,6 +20,10 @@ func TestAdminCLIGetAndDeclarativeApply(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/admin/api/buckets" {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer server.Close()
@@ -28,9 +32,14 @@ func TestAdminCLIGetAndDeclarativeApply(t *testing.T) {
 	t.Setenv("ADMIN_PASSWORD", "secret")
 
 	var output bytes.Buffer
-	if err := runAdminCLI(t.Context(), []string{"providers"}, &output); err != nil {
-		t.Fatal(err)
+	run := func(args ...string) {
+		t.Helper()
+		var stderr bytes.Buffer
+		if code := adminMain(t.Context(), args, strings.NewReader(""), &output, &stderr); code != 0 {
+			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
 	}
+	run("providers")
 	if !strings.Contains(output.String(), `"ok": true`) {
 		t.Fatalf("output=%q", output.String())
 	}
@@ -43,8 +52,10 @@ func TestAdminCLIGetAndDeclarativeApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	output.Reset()
-	if err := runAdminCLI(t.Context(), []string{"apply", path}, &output); err != nil {
-		t.Fatal(err)
+	run("apply", path)
+	// Apply first reads the buckets, to refuse disabling their protection.
+	if request := <-requests; request.Method != http.MethodGet || request.URL.Path != "/admin/api/buckets" {
+		t.Fatalf("lookup request=%s %s", request.Method, request.URL.Path)
 	}
 	if request := <-requests; request.Method != http.MethodPost || request.URL.Path != "/admin/api/declarative/apply" || request.Header.Get("Content-Type") != "application/json" {
 		t.Fatalf("apply request=%s %s headers=%v", request.Method, request.URL.Path, request.Header)

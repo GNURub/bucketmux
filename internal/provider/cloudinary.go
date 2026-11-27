@@ -3,17 +3,21 @@ package provider
 import (
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gnurub/bucketmux/internal/domain"
 )
@@ -23,87 +27,106 @@ type CloudinaryAdapter struct {
 }
 
 func NewCloudinaryAdapter() *CloudinaryAdapter {
-	return &CloudinaryAdapter{client: &http.Client{Timeout: 5 * time.Minute}}
+	return NewCloudinaryAdapterWithClient(&http.Client{Transport: newTransport()})
+}
+
+// NewCloudinaryAdapterWithClient uses client for every request. The API host is
+// fixed, so tests redirect requests through it.
+func NewCloudinaryAdapterWithClient(client *http.Client) *CloudinaryAdapter {
+	return &CloudinaryAdapter{client: client}
+}
+
+// New objects are uploaded as raw assets, which Cloudinary stores and delivers
+// byte for byte. Image assets, which earlier releases used for everything, are
+// still read and deleted.
+const (
+	cloudinaryRaw   = "raw"
+	cloudinaryImage = "image"
+
+	cloudinaryUpload        = "upload"
+	cloudinaryAuthenticated = "authenticated"
+
+	maxCloudinaryPublicID = 255
+)
+
+// cloudinaryDeliveryType is the delivery type of new assets. Authenticated
+// assets are only served through signed URLs.
+func cloudinaryDeliveryType(account domain.ProviderAccount) (string, error) {
+	switch value := strings.ToLower(strings.TrimSpace(account.Settings["delivery_type"])); value {
+	case "", cloudinaryUpload:
+		return cloudinaryUpload, nil
+	case cloudinaryAuthenticated:
+		return value, nil
+	default:
+		return "", fmt.Errorf("cloudinary delivery_type must be upload or authenticated, not %q", value)
+	}
+}
+
+func cloudinaryPublicID(value string) (string, error) {
+	if value == "" || utf8.RuneCountInString(value) > maxCloudinaryPublicID || value != strings.Trim(value, " /") || strings.ContainsAny(value, "?&#\\%<>+") {
+		return "", fmt.Errorf("%q is not a valid Cloudinary public ID", value)
+	}
+	return value, nil
 }
 
 func (a *CloudinaryAdapter) Put(ctx context.Context, account domain.ProviderAccount, input domain.PutObjectInput, body io.Reader) (domain.StoredObject, error) {
+	const op = "upload cloudinary object"
+	permanent := func(err error) (domain.StoredObject, error) {
+		return domain.StoredObject{}, &Error{Op: op, Kind: FailurePermanent, Err: err}
+	}
 	cloudName := cloudinaryCloudName(account)
 	if cloudName == "" {
-		return domain.StoredObject{}, fmt.Errorf("cloudinary provider %s requires settings.cloud_name", account.ID)
+		return permanent(fmt.Errorf("cloudinary provider %s requires settings.cloud_name", account.ID))
 	}
-	publicID := strings.Trim(strings.TrimPrefix(input.StorageKey(), "/"), "/")
-	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
-	params := map[string]string{"public_id": publicID, "timestamp": timestamp, "overwrite": "true"}
-	signature := signCloudinary(params, account.SecretKey)
+	publicID, err := cloudinaryPublicID(strings.TrimPrefix(input.StorageKey(), "/"))
+	if err != nil {
+		return permanent(err)
+	}
+	deliveryType, err := cloudinaryDeliveryType(account)
+	if err != nil {
+		return permanent(err)
+	}
+	params := map[string]string{"public_id": publicID, "overwrite": "true"}
+	if deliveryType != cloudinaryUpload {
+		params["type"] = deliveryType
+	}
+	signCloudinaryRequest(params, account)
 
 	pipeReader, pipeWriter := io.Pipe()
 	writer := multipart.NewWriter(pipeWriter)
-	writeErr := make(chan error, 1)
+	written := make(chan struct{})
 	go func() {
-		defer close(writeErr)
-		defer func() { _ = pipeWriter.Close() }()
-		if err := writer.WriteField("api_key", account.AccessKey); err != nil {
-			writeErr <- err
-			return
-		}
-		if err := writer.WriteField("timestamp", timestamp); err != nil {
-			writeErr <- err
-			return
-		}
-		if err := writer.WriteField("public_id", publicID); err != nil {
-			writeErr <- err
-			return
-		}
-		if err := writer.WriteField("overwrite", "true"); err != nil {
-			writeErr <- err
-			return
-		}
-		if err := writer.WriteField("signature", signature); err != nil {
-			writeErr <- err
-			return
-		}
-		part, err := writer.CreateFormFile("file", publicID)
-		if err != nil {
-			writeErr <- err
-			return
-		}
-		if _, err := io.Copy(part, body); err != nil {
-			_ = pipeWriter.CloseWithError(err)
-			writeErr <- err
-			return
-		}
-		if err := writer.Close(); err != nil {
-			writeErr <- err
-			return
-		}
+		defer close(written)
+		_ = pipeWriter.CloseWithError(writeCloudinaryForm(writer, params, publicID, body))
+	}()
+	// The writer must be done with body before the caller may reuse it.
+	defer func() {
+		_ = pipeReader.Close()
+		<-written
 	}()
 
-	endpoint := fmt.Sprintf("https://api.cloudinary.com/v1_1/%s/image/upload", url.PathEscape(cloudName))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pipeReader)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cloudinaryAPIURL(cloudName, cloudinaryRaw+"/upload"), pipeReader)
 	if err != nil {
 		return domain.StoredObject{}, err
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	res, err := a.client.Do(req)
+	res, err := sendTransfer(a.client, req, account)
 	if err != nil {
-		return domain.StoredObject{}, fmt.Errorf("upload cloudinary object: %w", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return domain.StoredObject{}, fmt.Errorf("upload cloudinary object failed: status=%d body=%s", res.StatusCode, strings.TrimSpace(string(body)))
+		return domain.StoredObject{}, &Error{Op: op, Kind: FailureUnavailable, Err: err}
 	}
 	var decoded struct {
 		PublicID  string `json:"public_id"`
 		SecureURL string `json:"secure_url"`
 		Bytes     int64  `json:"bytes"`
-		Format    string `json:"format"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&decoded); err != nil {
-		return domain.StoredObject{}, fmt.Errorf("decode cloudinary response: %w", err)
+	if err := decodeCloudinaryResponse(op, res, &decoded); err != nil {
+		return domain.StoredObject{}, err
 	}
-	if err := <-writeErr; err != nil {
-		return domain.StoredObject{}, fmt.Errorf("stream cloudinary object: %w", err)
+	if decoded.PublicID != publicID || !strings.HasPrefix(decoded.SecureURL, "http") {
+		return domain.StoredObject{}, &Error{Op: op, Kind: FailureUnavailable, Err: errors.New("response does not describe the uploaded asset")}
+	}
+	if input.Size >= 0 && decoded.Bytes != input.Size {
+		return permanent(fmt.Errorf("cloudinary stored %d of %d bytes", decoded.Bytes, input.Size))
 	}
 	return domain.StoredObject{
 		ProviderAccountID: account.ID,
@@ -111,74 +134,208 @@ func (a *CloudinaryAdapter) Put(ctx context.Context, account domain.ProviderAcco
 		RemoteKey:         decoded.PublicID,
 		Size:              decoded.Bytes,
 		ContentType:       input.ContentType,
-		ETag:              decoded.SecureURL,
+		// The provider ETag holds the delivery URL. Clients are shown the
+		// ETag BucketMux computes.
+		ETag: decoded.SecureURL,
 	}, nil
 }
 
-func (a *CloudinaryAdapter) Get(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (io.ReadCloser, domain.ObjectRecord, error) {
-	if obj.ETag == "" || !strings.HasPrefix(obj.ETag, "http") {
-		return nil, obj, fmt.Errorf("cloudinary object has no delivery URL")
+func writeCloudinaryForm(writer *multipart.Writer, params map[string]string, filename string, body io.Reader) error {
+	for name, value := range params {
+		if err := writer.WriteField(name, value); err != nil {
+			return err
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, obj.ETag, nil)
+	part, err := writer.CreateFormFile("file", filename)
 	if err != nil {
-		return nil, obj, err
+		return err
 	}
-	res, err := a.client.Do(req)
+	if _, err := io.Copy(part, body); err != nil {
+		return err
+	}
+	return writer.Close()
+}
+
+// signCloudinaryRequest completes the parameters of a signed API request.
+func signCloudinaryRequest(params map[string]string, account domain.ProviderAccount) {
+	params["timestamp"] = strconv.FormatInt(time.Now().Unix(), 10)
+	params["signature"] = signCloudinary(params, account.SecretKey)
+	params["api_key"] = account.AccessKey
+}
+
+func cloudinaryAPIURL(cloudName, suffix string) string {
+	return "https://api.cloudinary.com/v1_1/" + url.PathEscape(cloudName) + "/" + suffix
+}
+
+func decodeCloudinaryResponse(op string, res *http.Response, result any) error {
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return HTTPError(op, res, string(body))
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(result); err != nil {
+		return &Error{Op: op, Kind: FailureUnavailable, Err: fmt.Errorf("decode response: %w", err)}
+	}
+	return nil
+}
+
+// cloudinaryAsset identifies one asset: the same public ID may name different
+// assets of different resource and delivery types.
+type cloudinaryAsset struct{ resourceType, deliveryType string }
+
+// parseCloudinaryURL reads the asset types from a delivery URL of the form
+// .../<resource type>/<delivery type>/...
+func parseCloudinaryURL(value string) (cloudinaryAsset, bool) {
+	parsed, err := url.Parse(value)
+	if err != nil || !parsed.IsAbs() {
+		return cloudinaryAsset{}, false
+	}
+	segments := strings.Split(parsed.Path, "/")
+	for index := 0; index+1 < len(segments); index++ {
+		resourceType, deliveryType := segments[index], segments[index+1]
+		if (resourceType == cloudinaryRaw || resourceType == cloudinaryImage) && (deliveryType == cloudinaryUpload || deliveryType == cloudinaryAuthenticated) {
+			return cloudinaryAsset{resourceType, deliveryType}, true
+		}
+	}
+	return cloudinaryAsset{}, false
+}
+
+// cloudinaryDeliveryURL returns the URL that serves a record. Authenticated
+// assets need the signature the official SDKs compute: the first eight
+// characters of the URL-safe base64 SHA-1 of the public ID and the API secret.
+func cloudinaryDeliveryURL(account domain.ProviderAccount, obj domain.ObjectRecord) (string, error) {
+	asset, ok := parseCloudinaryURL(obj.ETag)
+	if !strings.HasPrefix(obj.ETag, "http") {
+		return "", fmt.Errorf("cloudinary object has no delivery URL")
+	}
+	if !ok || asset.deliveryType != cloudinaryAuthenticated {
+		return obj.ETag, nil
+	}
+	marker := "/" + asset.resourceType + "/" + cloudinaryAuthenticated + "/"
+	prefix, rest, _ := strings.Cut(obj.ETag, marker)
+	if strings.HasPrefix(rest, "s--") {
+		return obj.ETag, nil
+	}
+	sum := sha1.Sum([]byte(obj.RemoteKey + account.SecretKey))
+	return prefix + marker + "s--" + base64.URLEncoding.EncodeToString(sum[:])[:8] + "--/" + rest, nil
+}
+
+func (a *CloudinaryAdapter) deliver(ctx context.Context, account domain.ProviderAccount, op, method string, obj domain.ObjectRecord) (*http.Response, error) {
+	address, err := cloudinaryDeliveryURL(account, obj)
 	if err != nil {
-		return nil, obj, err
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := sendTransfer(a.client, req, account)
+	if err != nil {
+		return nil, &Error{Op: op, Kind: FailureUnavailable, Err: err}
 	}
 	if res.StatusCode != http.StatusOK {
 		defer func() { _ = res.Body.Close() }()
-		return nil, obj, fmt.Errorf("get cloudinary object failed: status=%d", res.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return nil, HTTPError(op, res, string(body))
+	}
+	return res, nil
+}
+
+func (a *CloudinaryAdapter) Get(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (io.ReadCloser, domain.ObjectRecord, error) {
+	res, err := a.deliver(ctx, account, "get cloudinary object", http.MethodGet, obj)
+	if err != nil {
+		return nil, obj, err
 	}
 	return res.Body, obj, nil
 }
 
 func (a *CloudinaryAdapter) Head(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (domain.ObjectRecord, error) {
-	if obj.ETag == "" || !strings.HasPrefix(obj.ETag, "http") {
-		return obj, fmt.Errorf("cloudinary object has no delivery URL")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, obj.ETag, nil)
-	if err != nil {
-		return obj, err
-	}
-	res, err := a.client.Do(req)
+	ctx, cancel := controlContext(ctx, account)
+	defer cancel()
+	res, err := a.deliver(ctx, account, "head cloudinary object", http.MethodHead, obj)
 	if err != nil {
 		return obj, err
 	}
 	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode != http.StatusOK {
-		return obj, fmt.Errorf("head cloudinary object failed: status=%d", res.StatusCode)
-	}
 	obj.Size = res.ContentLength
 	obj.ContentType = res.Header.Get("Content-Type")
 	return obj, nil
 }
 
+// deleteCandidates lists the assets a record may stand for. A delivery URL names
+// the asset exactly. Cleanup records have none: generated keys are raw assets,
+// and older releases uploaded image assets.
+func cloudinaryDeleteCandidates(account domain.ProviderAccount, obj domain.ObjectRecord) []cloudinaryAsset {
+	if asset, ok := parseCloudinaryURL(obj.ETag); ok {
+		return []cloudinaryAsset{asset}
+	}
+	raw := []cloudinaryAsset{{cloudinaryRaw, cloudinaryUpload}, {cloudinaryRaw, cloudinaryAuthenticated}}
+	if deliveryType, err := cloudinaryDeliveryType(account); err == nil && deliveryType == cloudinaryAuthenticated {
+		slices.Reverse(raw)
+	}
+	image := cloudinaryAsset{cloudinaryImage, cloudinaryUpload}
+	if IsGeneratedBlobKey(obj.RemoteKey) {
+		return append(raw, image)
+	}
+	return append([]cloudinaryAsset{image}, raw...)
+}
+
 func (a *CloudinaryAdapter) Delete(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) error {
-	cloudName := cloudinaryCloudName(account)
-	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
-	params := map[string]string{"public_id": obj.RemoteKey, "timestamp": timestamp}
+	for _, asset := range cloudinaryDeleteCandidates(account, obj) {
+		deleted, err := a.destroy(ctx, account, asset, obj.RemoteKey)
+		if err != nil || deleted {
+			return err
+		}
+	}
+	return nil
+}
+
+// destroy deletes one asset and invalidates its CDN copies. It reports false
+// when there is no such asset.
+func (a *CloudinaryAdapter) destroy(ctx context.Context, account domain.ProviderAccount, asset cloudinaryAsset, publicID string) (bool, error) {
+	const op = "delete cloudinary object"
+	params := map[string]string{"public_id": publicID, "invalidate": "true"}
+	if asset.deliveryType != cloudinaryUpload {
+		params["type"] = asset.deliveryType
+	}
+	signCloudinaryRequest(params, account)
 	form := url.Values{}
-	form.Set("api_key", account.AccessKey)
-	form.Set("timestamp", timestamp)
-	form.Set("public_id", obj.RemoteKey)
-	form.Set("signature", signCloudinary(params, account.SecretKey))
-	endpoint := fmt.Sprintf("https://api.cloudinary.com/v1_1/%s/image/destroy", url.PathEscape(cloudName))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	for name, value := range params {
+		form.Set(name, value)
+	}
+	ctx, cancel := controlContext(ctx, account)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cloudinaryAPIURL(cloudinaryCloudName(account), asset.resourceType+"/destroy"), strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	res, err := a.client.Do(req)
 	if err != nil {
-		return err
+		return false, &Error{Op: op, Kind: FailureUnavailable, Err: err}
 	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return fmt.Errorf("delete cloudinary object failed: status=%d", res.StatusCode)
+	var decoded struct {
+		Result string `json:"result"`
 	}
-	return nil
+	if err := decodeCloudinaryResponse(op, res, &decoded); err != nil {
+		return false, err
+	}
+	switch decoded.Result {
+	case "ok":
+		return true, nil
+	case "not found":
+		return false, nil
+	default:
+		return false, &Error{Op: op, Kind: FailureUnavailable, Err: fmt.Errorf("unexpected result %q", decoded.Result)}
+	}
+}
+
+func (a *CloudinaryAdapter) Capabilities(domain.ProviderAccount) domain.ProviderCapabilities {
+	return domain.ProviderCapabilities{Limitations: []string{
+		"Verified against simulated Cloudinary API responses only.",
+		"Objects are stored as raw assets in one request; chunked upload is not implemented, so objects above 100 MB are not placed here unless max_object_size_bytes says otherwise. Your plan may set a lower limit.",
+		"Assets are publicly deliverable by anyone who knows their random URL unless settings.delivery_type is authenticated.",
+	}}
 }
 
 func (a *CloudinaryAdapter) Health(ctx context.Context, account domain.ProviderAccount) domain.ProviderHealth {
@@ -211,6 +368,14 @@ func (a *CloudinaryAdapter) Health(ctx context.Context, account domain.ProviderA
 	}
 }
 
+func (a *CloudinaryAdapter) BlobLocation(account domain.ProviderAccount, obj domain.ObjectRecord) (string, error) {
+	return "cloudinary://" + cloudinaryCloudName(account) + "/" + obj.RemoteKey, nil
+}
+
+func (a *CloudinaryAdapter) RemoteBucketFor(account domain.ProviderAccount) string {
+	return cloudinaryCloudName(account)
+}
+
 func cloudinaryCloudName(account domain.ProviderAccount) string {
 	if account.Settings != nil && account.Settings["cloud_name"] != "" {
 		return account.Settings["cloud_name"]
@@ -226,7 +391,9 @@ func signCloudinary(params map[string]string, secret string) string {
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
-		parts = append(parts, key+"="+params[key])
+		// Signature version 2 escapes ampersands so that a value cannot pose as
+		// another parameter.
+		parts = append(parts, strings.ReplaceAll(key+"="+params[key], "&", "%26"))
 	}
 	sum := sha1.Sum([]byte(strings.Join(parts, "&") + secret))
 	return hex.EncodeToString(sum[:])

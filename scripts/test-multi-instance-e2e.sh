@@ -17,7 +17,6 @@ secret_key="multi-instance-secret"
 failover_key="multi-instance/failover.txt"
 failover_body="object remains available while either replica is restarted"
 multipart_failover_key="multi-instance/multipart-process-failover.txt"
-multipart_failover_body="multipart continues on another process with shared staging"
 work_dir="$(mktemp -d)"
 
 cleanup() {
@@ -56,12 +55,20 @@ PY
     return 1
   fi
 
+  # Every part but the last must reach the 5 MiB S3 minimum size.
+  {
+    printf 'multipart continues '
+    head -c 5242880 /dev/zero | tr '\0' ' '
+  } >"$work_dir/part1.body"
+  printf 'on another process with shared staging' >"$work_dir/part2.body"
+  cat "$work_dir/part1.body" "$work_dir/part2.body" >"$work_dir/multipart.expected"
+
   curl --fail --silent --show-error \
     --dump-header "$work_dir/part1.headers" \
     -X PUT "http://127.0.0.1:${proxy_port}/images/${multipart_failover_key}?partNumber=1&uploadId=${upload_id}" \
     -H "X-S3LS-Access-Key: ${access_key}" \
     -H "X-S3LS-Secret-Key: ${secret_key}" \
-    --data-binary "multipart continues " \
+    --data-binary "@$work_dir/part1.body" \
     --output /dev/null
   etag1="$(header_value "$work_dir/part1.headers" "ETag")"
 
@@ -81,7 +88,7 @@ PY
     -X PUT "http://127.0.0.1:${proxy_port}/images/${multipart_failover_key}?partNumber=2&uploadId=${upload_id}" \
     -H "X-S3LS-Access-Key: ${access_key}" \
     -H "X-S3LS-Secret-Key: ${secret_key}" \
-    --data-binary "on another process with shared staging" \
+    --data-binary "@$work_dir/part2.body" \
     --output /dev/null
   etag2="$(header_value "$work_dir/part2.headers" "ETag")"
   complete_body="<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>${etag2}</ETag></Part></CompleteMultipartUpload>"
@@ -92,11 +99,12 @@ PY
     -H "X-S3LS-Secret-Key: ${secret_key}" \
     --data-binary "$complete_body" \
     --output /dev/null
-  multipart_response="$(curl --fail --silent --show-error \
+  curl --fail --silent --show-error \
     "http://127.0.0.1:${proxy_port}/images/${multipart_failover_key}" \
     -H "X-S3LS-Access-Key: ${access_key}" \
-    -H "X-S3LS-Secret-Key: ${secret_key}")"
-  if [ "$multipart_response" != "$multipart_failover_body" ]; then
+    -H "X-S3LS-Secret-Key: ${secret_key}" \
+    --output "$work_dir/multipart.response"
+  if ! cmp -s "$work_dir/multipart.response" "$work_dir/multipart.expected"; then
     echo "Multipart process failover returned unexpected content" >&2
     return 1
   fi

@@ -29,10 +29,12 @@
 | `POST` | `/admin/upload` | Multipart form object upload. |
 | `GET,POST` | `/admin/api/providers` | Provider JSON list/create/update. |
 | `DELETE` | `/admin/api/providers/{id}` | Provider JSON delete. |
+| `POST` | `/admin/api/providers/{id}/cleanups/abandon` | Drops pending blob cleanups of an unreachable provider; needs `confirm`. |
 | `GET,POST` | `/admin/api/hooks` | Hook JSON list/create/update. |
 | `DELETE` | `/admin/api/hooks/{id}` | Hook JSON delete. |
 | `GET` | `/admin/api/hook-deliveries` | Delivery history. |
 | `GET,POST` | `/admin/api/buckets` | Bucket list/create/update. |
+| `DELETE` | `/admin/api/buckets/{name}` | Delete an empty bucket; `409` otherwise; audited. |
 | `GET` | `/admin/api/usage` | Provider/bucket usage. |
 | `GET` | `/admin/api/provider-health` | Provider health. |
 | `GET` | `/admin/api/objects` | Object browser JSON. |
@@ -53,6 +55,7 @@
 
 ## ANTI-PATTERNS
 
+- Provider deletion returns `409` while the provider is in use (`store.ErrProviderInUse`); do not delete around `Store.DeleteProvider`. For an unreachable provider, `Service.AbandonProviderCleanups` (confirmation `Abandon cleanups permanently`) is the only way to drop its pending cleanups; its audit events commit with the deletion.
 - Do not change dialog IDs, input names, or confirmation phrases without updating `handler_test.go`.
 - Do not expose stored secrets in HTML or JSON; UI copy says existing secrets are never shown.
 - Do not add admin endpoints outside the Basic Auth gate.

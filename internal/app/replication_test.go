@@ -10,6 +10,7 @@ import (
 
 	"github.com/gnurub/bucketmux/internal/config"
 	"github.com/gnurub/bucketmux/internal/domain"
+	"github.com/gnurub/bucketmux/internal/provider"
 )
 
 func TestPutObjectReplicatesToSelectedBucketProviders(t *testing.T) {
@@ -89,14 +90,18 @@ func TestPutObjectReplicatesToSelectedBucketProviders(t *testing.T) {
 	if len(replicas) != 1 || replicas[0].ProviderAccountID != "local-replica" || replicas[0].Status != "succeeded" {
 		t.Fatalf("replicas after run = %+v", replicas)
 	}
-	data, err := os.ReadFile(filepath.Join(dataDir, "replica", "images", "photos", "demo.txt"))
+	replicaPath := physicalPath(t, svc, objectRecordForReplica(obj, replicas[0]))
+	if !strings.HasPrefix(replicaPath, filepath.Join(dataDir, "replica")+string(filepath.Separator)) {
+		t.Fatalf("replica path %q is outside the replica provider", replicaPath)
+	}
+	data, err := os.ReadFile(replicaPath)
 	if err != nil {
 		t.Fatalf("ReadFile(replica) error = %v", err)
 	}
 	if string(data) != "replicated" {
 		t.Fatalf("replica data = %q", string(data))
 	}
-	if err := os.Remove(filepath.Join(dataDir, "primary", "images", "photos", "demo.txt")); err != nil {
+	if err := os.Remove(physicalPath(t, svc, obj)); err != nil {
 		t.Fatalf("remove primary fixture: %v", err)
 	}
 	body, served, err := svc.GetObject(context.Background(), "images", "photos/demo.txt")
@@ -116,11 +121,18 @@ func TestPutObjectReplicatesToSelectedBucketProviders(t *testing.T) {
 	if err != nil || !repair.Repaired {
 		t.Fatalf("RepairObject() = %+v, %v", repair, err)
 	}
-	primaryData, err := os.ReadFile(filepath.Join(dataDir, "primary", "images", "photos", "demo.txt"))
+	repaired, err := svc.Store.GetObject(context.Background(), "images", "photos/demo.txt")
+	if err != nil {
+		t.Fatalf("GetObject(repaired) error = %v", err)
+	}
+	if !strings.HasPrefix(physicalPath(t, svc, repaired), filepath.Join(dataDir, "primary")+string(filepath.Separator)) {
+		t.Fatalf("repaired object left the primary provider: %+v", repaired)
+	}
+	primaryData, err := os.ReadFile(physicalPath(t, svc, repaired))
 	if err != nil || string(primaryData) != "replicated" {
 		t.Fatalf("repaired primary=%q err=%v", primaryData, err)
 	}
-	if err := os.Remove(filepath.Join(dataDir, "primary", "images", "photos", "demo.txt")); err != nil {
+	if err := os.Remove(physicalPath(t, svc, repaired)); err != nil {
 		t.Fatalf("remove repaired primary fixture: %v", err)
 	}
 	job, err := svc.CreateRepairJob(context.Background(), "images", "photos/")
@@ -138,7 +150,7 @@ func TestPutObjectReplicatesToSelectedBucketProviders(t *testing.T) {
 	if err := svc.DeleteObject(context.Background(), "images", "photos/demo.txt"); err != nil {
 		t.Fatalf("DeleteObject() error = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, "replica", "images", "photos", "demo.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(replicaPath); !os.IsNotExist(err) {
 		t.Fatalf("replica file still exists or stat failed unexpectedly: %v", err)
 	}
 	replicas, err = svc.Store.ListObjectReplicas(context.Background(), "images", "photos/demo.txt")
@@ -148,4 +160,18 @@ func TestPutObjectReplicatesToSelectedBucketProviders(t *testing.T) {
 	if len(replicas) != 0 {
 		t.Fatalf("replicas after delete = %+v", replicas)
 	}
+}
+
+// physicalPath returns the file backing a record on a local provider.
+func physicalPath(t *testing.T, svc *Service, record domain.ObjectRecord) string {
+	t.Helper()
+	account, err := svc.Store.GetProvider(t.Context(), record.ProviderAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	location, err := provider.NewLocalAdapter(svc.Config.Server.DataDir).BlobLocation(account, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimPrefix(location, "file://")
 }

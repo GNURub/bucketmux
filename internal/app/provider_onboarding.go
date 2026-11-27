@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +12,9 @@ import (
 	"github.com/gnurub/bucketmux/internal/provider"
 )
 
+// credentialFailurePause is how long writes avoid a provider that refused one.
+const credentialFailurePause = 5 * time.Minute
+
 func (s *Service) ValidateProvider(ctx context.Context, account domain.ProviderAccount) (domain.ProviderValidation, error) {
 	if strings.TrimSpace(account.ID) == "" || account.Kind == "" || strings.TrimSpace(account.Bucket) == "" {
 		return domain.ProviderValidation{}, fmt.Errorf("provider id, kind and bucket are required")
@@ -18,7 +22,7 @@ func (s *Service) ValidateProvider(ctx context.Context, account domain.ProviderA
 	if account.CapacityBytes < 0 {
 		return domain.ProviderValidation{}, fmt.Errorf("provider capacity_bytes cannot be negative")
 	}
-	if err := validateProviderLimits(account.Settings); err != nil {
+	if err := validateProviderSettings(account.Kind, account.Settings); err != nil {
 		return domain.ProviderValidation{}, err
 	}
 	decrypted, err := s.decryptAccount(account)
@@ -43,8 +47,31 @@ func (s *Service) ValidateProvider(ctx context.Context, account domain.ProviderA
 	return domain.ProviderValidation{ProviderAccountID: account.ID, Health: health, Capabilities: capabilities}, nil
 }
 
-func validateProviderLimits(settings map[string]string) error {
-	for _, key := range []string{"max_object_size_bytes", "min_free_bytes", "quota_margin_bytes", "monthly_upload_quota_bytes"} {
+func validateProviderSettings(kind domain.ProviderKind, settings map[string]string) error {
+	if value := strings.TrimSpace(settings["multipart_part_size_bytes"]); value != "" {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed < 5<<20 || parsed > 4000<<20 {
+			return fmt.Errorf("provider setting multipart_part_size_bytes must be between 5 MiB and 4000 MiB")
+		}
+	}
+	oneOf := func(key string, allowed ...string) error {
+		value := strings.ToLower(strings.TrimSpace(settings[key]))
+		if value == "" || slices.Contains(allowed, value) {
+			return nil
+		}
+		return fmt.Errorf("provider setting %s must be %s", key, strings.Join(allowed, " or "))
+	}
+	var err error
+	switch kind {
+	case domain.ProviderKindVercelBlob:
+		err = oneOf("access", "private", "public")
+	case domain.ProviderKindCloudinary:
+		err = oneOf("delivery_type", "upload", "authenticated")
+	}
+	if err != nil {
+		return err
+	}
+	for _, key := range []string{"max_object_size_bytes", "min_free_bytes", "quota_margin_bytes", "monthly_upload_quota_bytes", "multipart_threshold_bytes", "request_timeout_seconds", "stall_timeout_seconds"} {
 		value := strings.TrimSpace(settings[key])
 		if value == "" {
 			continue
@@ -94,12 +121,18 @@ func (s *Service) recordProviderWriteFailure(ctx context.Context, account domain
 		return
 	}
 	status := string(kind)
+	// An exhausted quota lasts until usage is reconciled. Every other failure
+	// expires: a refusal may concern one object only, and a broken provider
+	// simply fails over again on its next attempt.
 	var until time.Time
-	if kind == provider.FailureThrottled || kind == provider.FailureUnavailable {
+	if kind != provider.FailureQuota {
 		if retryAfter <= 0 {
-			if kind == provider.FailureThrottled {
+			switch kind {
+			case provider.FailureThrottled:
 				retryAfter = time.Minute
-			} else {
+			case provider.FailureCredentials:
+				retryAfter = credentialFailurePause
+			default:
 				retryAfter = 30 * time.Second
 			}
 		}

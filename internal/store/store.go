@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gnurub/bucketmux/internal/config"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -215,12 +216,12 @@ CREATE TABLE IF NOT EXISTS provider_accounts (
   bucket TEXT NOT NULL,
   access_key TEXT NOT NULL DEFAULT '',
   secret_encrypted TEXT NOT NULL DEFAULT '',
-  capacity_bytes INTEGER NOT NULL DEFAULT 0,
-  used_bytes INTEGER NOT NULL DEFAULT 0,
-  remote_capacity_bytes INTEGER NOT NULL DEFAULT 0,
-  remote_used_bytes INTEGER NOT NULL DEFAULT 0,
-  reserved_bytes INTEGER NOT NULL DEFAULT 0,
-  monthly_uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+  capacity_bytes BIGINT NOT NULL DEFAULT 0,
+  used_bytes BIGINT NOT NULL DEFAULT 0,
+  remote_capacity_bytes BIGINT NOT NULL DEFAULT 0,
+  remote_used_bytes BIGINT NOT NULL DEFAULT 0,
+  reserved_bytes BIGINT NOT NULL DEFAULT 0,
+  monthly_uploaded_bytes BIGINT NOT NULL DEFAULT 0,
   monthly_period TEXT NOT NULL DEFAULT '',
   priority INTEGER NOT NULL DEFAULT 100,
   enabled INTEGER NOT NULL DEFAULT 1,
@@ -253,7 +254,7 @@ CREATE TABLE IF NOT EXISTS objects (
   provider_account_id TEXT NOT NULL,
   remote_bucket TEXT NOT NULL,
   remote_key TEXT NOT NULL,
-  size INTEGER NOT NULL,
+  size BIGINT NOT NULL,
   content_type TEXT NOT NULL DEFAULT '',
   etag TEXT NOT NULL DEFAULT '',
   checksum_sha256 TEXT NOT NULL DEFAULT '',
@@ -306,7 +307,7 @@ CREATE TABLE IF NOT EXISTS object_versions (
   provider_account_id TEXT NOT NULL,
   remote_bucket TEXT NOT NULL,
   remote_key TEXT NOT NULL,
-  size INTEGER NOT NULL,
+  size BIGINT NOT NULL,
   content_type TEXT NOT NULL DEFAULT '',
   etag TEXT NOT NULL DEFAULT '',
   checksum_sha256 TEXT NOT NULL DEFAULT '',
@@ -327,7 +328,7 @@ CREATE TABLE IF NOT EXISTS trash_objects (
   provider_account_id TEXT NOT NULL,
   remote_bucket TEXT NOT NULL,
   remote_key TEXT NOT NULL,
-  size INTEGER NOT NULL,
+  size BIGINT NOT NULL,
   content_type TEXT NOT NULL DEFAULT '',
   etag TEXT NOT NULL DEFAULT '',
   checksum_sha256 TEXT NOT NULL DEFAULT '',
@@ -344,7 +345,7 @@ CREATE TABLE IF NOT EXISTS object_replicas (
   provider_account_id TEXT NOT NULL,
   remote_bucket TEXT NOT NULL DEFAULT '',
   remote_key TEXT NOT NULL DEFAULT '',
-  size INTEGER NOT NULL DEFAULT 0,
+  size BIGINT NOT NULL DEFAULT 0,
   etag TEXT NOT NULL DEFAULT '',
   checksum_sha256 TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
@@ -361,7 +362,7 @@ CREATE INDEX IF NOT EXISTS idx_object_replicas_status ON object_replicas(status,
 CREATE TABLE IF NOT EXISTS provider_reservations (
   id TEXT PRIMARY KEY,
   provider_account_id TEXT NOT NULL,
-  bytes INTEGER NOT NULL,
+  bytes BIGINT NOT NULL,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   FOREIGN KEY (provider_account_id) REFERENCES provider_accounts(id) ON DELETE CASCADE
@@ -398,9 +399,9 @@ CREATE TABLE IF NOT EXISTS wasm_plugins (
   operation_policy_json TEXT NOT NULL DEFAULT '{}',
   enabled INTEGER NOT NULL DEFAULT 0,
   timeout_millis INTEGER NOT NULL DEFAULT 5000,
-  memory_limit_bytes INTEGER NOT NULL DEFAULT 67108864,
-  max_input_bytes INTEGER NOT NULL DEFAULT 67108864,
-  max_output_bytes INTEGER NOT NULL DEFAULT 67108864,
+  memory_limit_bytes BIGINT NOT NULL DEFAULT 67108864,
+  max_input_bytes BIGINT NOT NULL DEFAULT 67108864,
+  max_output_bytes BIGINT NOT NULL DEFAULT 67108864,
   max_attempts INTEGER NOT NULL DEFAULT 3,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -439,7 +440,7 @@ CREATE TABLE IF NOT EXISTS multipart_parts (
   upload_id TEXT NOT NULL,
   part_number INTEGER NOT NULL,
   path TEXT NOT NULL,
-  size INTEGER NOT NULL,
+  size BIGINT NOT NULL,
   etag TEXT NOT NULL,
   checksum_sha256 TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
@@ -580,10 +581,50 @@ CREATE TABLE IF NOT EXISTS maintenance_leases (
   leased_until TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_objects_blob ON objects(provider_account_id, remote_key);
+CREATE INDEX IF NOT EXISTS idx_object_versions_blob ON object_versions(provider_account_id, remote_key);
+CREATE INDEX IF NOT EXISTS idx_trash_objects_blob ON trash_objects(provider_account_id, remote_key);
+CREATE TABLE IF NOT EXISTS blob_cleanups (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  provider_account_id TEXT NOT NULL,
+  bucket TEXT NOT NULL DEFAULT '',
+  key TEXT NOT NULL DEFAULT '',
+  remote_bucket TEXT NOT NULL DEFAULT '',
+  remote_key TEXT NOT NULL,
+  checksum_sha256 TEXT NOT NULL DEFAULT '',
+  size BIGINT NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blob_tombstones (
+  remote_bucket TEXT NOT NULL,
+  remote_key TEXT NOT NULL,
+  deleted_at BIGINT NOT NULL,
+  PRIMARY KEY (remote_bucket, remote_key)
+);
+CREATE INDEX IF NOT EXISTS idx_blob_cleanups_due ON blob_cleanups(next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_blob_cleanups_remote_key ON blob_cleanups(remote_key);
+CREATE INDEX IF NOT EXISTS idx_objects_remote_key ON objects(remote_key);
+CREATE INDEX IF NOT EXISTS idx_object_versions_remote_key ON object_versions(remote_key);
+CREATE INDEX IF NOT EXISTS idx_trash_objects_remote_key ON trash_objects(remote_key);
+CREATE INDEX IF NOT EXISTS idx_object_replicas_remote_key ON object_replicas(remote_key);
+-- Older releases kept attributes after deleting an object, which let a new
+-- object under the same key inherit its version id and lock state.
+DELETE FROM object_attributes WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.bucket = object_attributes.bucket AND o.key = object_attributes.key);
 `
 	_, err := executor.ExecContext(ctx, schema)
 	if err != nil {
 		return fmt.Errorf("migrate %s: %w", s.dialect, err)
+	}
+	for _, table := range []string{"objects", "object_replicas"} {
+		if err := s.addColumnIfMissing(ctx, executor, table, "generation", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
 	}
 	if err := s.addColumnIfMissing(ctx, executor, "hooks", "headers_encrypted", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
@@ -608,10 +649,10 @@ CREATE TABLE IF NOT EXISTS maintenance_leases (
 		return err
 	}
 	for _, column := range []struct{ name, definition string }{
-		{"remote_capacity_bytes", "INTEGER NOT NULL DEFAULT 0"},
-		{"remote_used_bytes", "INTEGER NOT NULL DEFAULT 0"},
-		{"reserved_bytes", "INTEGER NOT NULL DEFAULT 0"},
-		{"monthly_uploaded_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"remote_capacity_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"remote_used_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"reserved_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"monthly_uploaded_bytes", "BIGINT NOT NULL DEFAULT 0"},
 		{"monthly_period", "TEXT NOT NULL DEFAULT ''"},
 		{"availability_status", "TEXT NOT NULL DEFAULT ''"},
 		{"availability_message", "TEXT NOT NULL DEFAULT ''"},
@@ -638,6 +679,71 @@ CREATE TABLE IF NOT EXISTS maintenance_leases (
 	}
 	if err := s.addColumnIfMissing(ctx, executor, "wasm_plugins", "operation_policy_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
+	}
+	for _, table := range []string{"objects", "object_versions", "trash_objects"} {
+		if err := s.addColumnIfMissing(ctx, executor, table, "s3_etag", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"objects", "object_versions", "trash_objects", "multipart_uploads"} {
+		if err := s.addColumnIfMissing(ctx, executor, table, "headers_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+			return err
+		}
+	}
+	for _, column := range []string{"metadata_json", "tags_json"} {
+		if err := s.addColumnIfMissing(ctx, executor, "multipart_uploads", column, "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+			return err
+		}
+	}
+	if s.dialect == dialectPostgres {
+		// Listings order keys by the "C" collation, which needs its own indexes
+		// unless the database already uses it.
+		for _, statement := range []string{
+			`CREATE INDEX IF NOT EXISTS idx_objects_key_binary ON objects(bucket, key COLLATE "C")`,
+			`CREATE INDEX IF NOT EXISTS idx_object_versions_key_binary ON object_versions(bucket, key COLLATE "C")`,
+		} {
+			if _, err := executor.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("create listing index: %w", err)
+			}
+		}
+	}
+	return s.widenByteColumns(ctx, executor)
+}
+
+// byteColumns hold sizes that exceed 32 bits. SQLite integers are always 64-bit,
+// but PostgreSQL INTEGER is not.
+var byteColumns = []struct {
+	table   string
+	columns []string
+}{
+	{"provider_accounts", []string{"capacity_bytes", "used_bytes", "remote_capacity_bytes", "remote_used_bytes", "reserved_bytes", "monthly_uploaded_bytes"}},
+	{"objects", []string{"size"}},
+	{"object_versions", []string{"size"}},
+	{"trash_objects", []string{"size"}},
+	{"object_replicas", []string{"size"}},
+	{"provider_reservations", []string{"bytes"}},
+	{"multipart_parts", []string{"size"}},
+	{"wasm_plugins", []string{"memory_limit_bytes", "max_input_bytes", "max_output_bytes"}},
+	{"blob_cleanups", []string{"size"}},
+}
+
+// widenByteColumns upgrades PostgreSQL databases created by older releases. A
+// column is altered only while it is still 32-bit, so it is idempotent.
+func (s *Store) widenByteColumns(ctx context.Context, executor migrationExecer) error {
+	if s.dialect != dialectPostgres {
+		return nil
+	}
+	for _, entry := range byteColumns {
+		for _, column := range entry.columns {
+			statement := fmt.Sprintf(`DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '%[1]s' AND column_name = '%[2]s' AND data_type = 'integer') THEN
+    ALTER TABLE %[1]s ALTER COLUMN %[2]s TYPE BIGINT;
+  END IF;
+END $$`, entry.table, column)
+			if _, err := executor.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("widen column %s.%s: %w", entry.table, column, err)
+			}
+		}
 	}
 	return nil
 }
@@ -725,9 +831,29 @@ func (s *Store) GetProvider(ctx context.Context, id string) (domain.ProviderAcco
 	return p, nil
 }
 
+// ErrProviderInUse reports a provider that the index, a running upload or a
+// pending cleanup still needs.
+var ErrProviderInUse = errors.New("provider is still in use")
+
+// DeleteProvider removes a provider that nothing needs any more. Without its
+// account, referenced objects could not be read and pending cleanups would
+// never delete their blobs.
 func (s *Store) DeleteProvider(ctx context.Context, id string) error {
-	_, err := s.exec(ctx, `DELETE FROM provider_accounts WHERE id = ?`, id)
-	return err
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		// The row lock serialises with capacity reservations of new uploads.
+		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE provider_accounts SET updated_at = updated_at WHERE id = ?`), id); err != nil {
+			return err
+		}
+		usage, err := s.providerUsage(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if usage != (providerReferences{}) {
+			return usage.err()
+		}
+		_, err = tx.ExecContext(ctx, s.rebind(`DELETE FROM provider_accounts WHERE id = ?`), id)
+		return err
+	})
 }
 
 func (s *Store) UpsertHook(ctx context.Context, hook domain.Hook) error {
@@ -936,27 +1062,12 @@ WHERE id = ?
 }
 
 func (s *Store) UpsertBucket(ctx context.Context, b domain.Bucket) error {
-	now := time.Now().UTC()
-	if b.CreatedAt.IsZero() {
-		b.CreatedAt = now
-	}
-	b.UpdatedAt = now
-	replicationProviderIDs, err := json.Marshal(b.ReplicationProviderIDs)
+	args, err := bucketRow(b)
 	if err != nil {
-		return fmt.Errorf("encode bucket replication providers: %w", err)
+		return err
 	}
-	lifecycleRules, err := json.Marshal(b.LifecycleRules)
-	if err != nil {
-		return fmt.Errorf("encode bucket lifecycle rules: %w", err)
-	}
-	if b.TrashRetentionDays <= 0 {
-		b.TrashRetentionDays = 30
-	}
-	_, err = s.exec(ctx, `
-INSERT INTO buckets (name, replication_enabled, replication_provider_ids_json, versioning_enabled, trash_enabled, trash_retention_days, object_lock_enabled, default_retention_mode, default_retention_days, lifecycle_rules_json, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(name) DO UPDATE SET replication_enabled=excluded.replication_enabled, replication_provider_ids_json=excluded.replication_provider_ids_json, versioning_enabled=excluded.versioning_enabled, trash_enabled=excluded.trash_enabled, trash_retention_days=excluded.trash_retention_days, object_lock_enabled=excluded.object_lock_enabled, default_retention_mode=excluded.default_retention_mode, default_retention_days=excluded.default_retention_days, lifecycle_rules_json=excluded.lifecycle_rules_json, updated_at=excluded.updated_at
-`, b.Name, boolToInt(b.ReplicationEnabled), string(replicationProviderIDs), boolToInt(b.VersioningEnabled), boolToInt(b.TrashEnabled), b.TrashRetentionDays, boolToInt(b.ObjectLockEnabled), b.DefaultRetentionMode, b.DefaultRetentionDays, string(lifecycleRules), b.CreatedAt.Format(time.RFC3339Nano), b.UpdatedAt.Format(time.RFC3339Nano))
+	_, err = s.exec(ctx, bucketInsert+`
+ON CONFLICT(name) DO UPDATE SET replication_enabled=excluded.replication_enabled, replication_provider_ids_json=excluded.replication_provider_ids_json, versioning_enabled=excluded.versioning_enabled, trash_enabled=excluded.trash_enabled, trash_retention_days=excluded.trash_retention_days, object_lock_enabled=excluded.object_lock_enabled, default_retention_mode=excluded.default_retention_mode, default_retention_days=excluded.default_retention_days, lifecycle_rules_json=excluded.lifecycle_rules_json, updated_at=excluded.updated_at`, args...)
 	return err
 }
 
@@ -1013,15 +1124,25 @@ func (s *Store) ListBuckets(ctx context.Context) ([]domain.Bucket, error) {
 	return out, rows.Err()
 }
 
+const objectInsert = `
+INSERT INTO objects (bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, generation, created_at, updated_at, s3_etag, headers_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+const objectSelect = `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, generation, created_at, updated_at, s3_etag, headers_json FROM objects`
+
+func objectRow(obj domain.ObjectRecord) []any {
+	return []any{obj.Bucket, obj.Key, obj.ProviderAccountID, obj.RemoteBucket, obj.RemoteKey, obj.Size, obj.ContentType, obj.ETag, obj.ChecksumSHA256, obj.ReplicaStatus, obj.Generation, obj.CreatedAt.Format(time.RFC3339Nano), obj.UpdatedAt.Format(time.RFC3339Nano), obj.S3ETag, encodeStringMap(obj.Headers)}
+}
+
+// PutObject writes an index row unconditionally and releases no blob. Object
+// lifecycle changes must use ApplyObjectChange.
 func (s *Store) PutObject(ctx context.Context, obj domain.ObjectRecord) error {
 	now := time.Now().UTC()
 	if obj.CreatedAt.IsZero() {
 		obj.CreatedAt = now
 	}
 	obj.UpdatedAt = now
-	_, err := s.exec(ctx, `
-INSERT INTO objects (bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	_, err := s.exec(ctx, objectInsert+`
 ON CONFLICT(bucket, key) DO UPDATE SET
   provider_account_id=excluded.provider_account_id,
   remote_bucket=excluded.remote_bucket,
@@ -1031,13 +1152,15 @@ ON CONFLICT(bucket, key) DO UPDATE SET
   etag=excluded.etag,
   checksum_sha256=excluded.checksum_sha256,
   replica_status=excluded.replica_status,
-  updated_at=excluded.updated_at
-`, obj.Bucket, obj.Key, obj.ProviderAccountID, obj.RemoteBucket, obj.RemoteKey, obj.Size, obj.ContentType, obj.ETag, obj.ChecksumSHA256, obj.ReplicaStatus, obj.CreatedAt.Format(time.RFC3339Nano), obj.UpdatedAt.Format(time.RFC3339Nano))
+  generation=excluded.generation,
+  updated_at=excluded.updated_at,
+  s3_etag=excluded.s3_etag,
+  headers_json=excluded.headers_json`, objectRow(obj)...)
 	return err
 }
 
 func (s *Store) GetObject(ctx context.Context, bucket, key string) (domain.ObjectRecord, error) {
-	row := s.queryRow(ctx, `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, created_at, updated_at FROM objects WHERE bucket = ? AND key = ?`, bucket, key)
+	row := s.queryRow(ctx, objectSelect+` WHERE bucket = ? AND key = ?`, bucket, key)
 	obj, err := scanObject(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.ObjectRecord{}, ErrNotFound
@@ -1052,7 +1175,7 @@ func (s *Store) GetObjectWithProvider(ctx context.Context, bucket, key string) (
 	row := s.queryRow(ctx, `
 SELECT
   o.bucket, o.key, o.provider_account_id, o.remote_bucket, o.remote_key, o.size,
-  o.content_type, o.etag, o.checksum_sha256, o.replica_status, o.created_at, o.updated_at,
+  o.content_type, o.etag, o.checksum_sha256, o.replica_status, o.generation, o.created_at, o.updated_at, o.s3_etag, o.headers_json,
   p.id, p.name, p.kind, p.endpoint, p.region, p.bucket, p.access_key, p.secret_encrypted,
   p.capacity_bytes, p.used_bytes, p.remote_capacity_bytes, p.remote_used_bytes, p.reserved_bytes,
   p.monthly_uploaded_bytes, p.monthly_period, p.priority, p.enabled, p.availability_status,
@@ -1076,7 +1199,14 @@ func (s *Store) ListObjectsAfter(ctx context.Context, bucket, prefix, startAfter
 	if limit <= 0 || limit > 1001 {
 		limit = 1000
 	}
-	rows, err := s.query(ctx, `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, created_at, updated_at FROM objects WHERE bucket = ? AND key LIKE ? AND key > ? ORDER BY key ASC LIMIT ?`, bucket, prefix+"%", startAfter, limit)
+	key := s.keyColumn()
+	// The range lets the primary key serve the prefix; substr is what makes the
+	// match literal and case-sensitive. LIKE is neither on every database.
+	condition, args := `bucket = ? AND substr(key, 1, length(?)) = ? AND `+key+` > ? AND `+key+` >= ?`, []any{bucket, prefix, prefix, startAfter, prefix}
+	if end, bounded := prefixEnd(prefix); bounded {
+		condition, args = condition+` AND `+key+` < ?`, append(args, end)
+	}
+	rows, err := s.query(ctx, objectSelect+` WHERE `+condition+` ORDER BY `+key+` ASC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -1092,12 +1222,23 @@ func (s *Store) ListObjectsAfter(ctx context.Context, bucket, prefix, startAfter
 	return out, rows.Err()
 }
 
+// DeleteObject removes the current index entry of a key together with its
+// attributes, so a later object cannot inherit its version or lock state.
 func (s *Store) DeleteObject(ctx context.Context, bucket, key string) error {
-	_, err := s.exec(ctx, `DELETE FROM objects WHERE bucket = ? AND key = ?`, bucket, key)
+	if _, err := s.exec(ctx, `DELETE FROM objects WHERE bucket = ? AND key = ?`, bucket, key); err != nil {
+		return err
+	}
+	_, err := s.exec(ctx, `DELETE FROM object_attributes WHERE bucket = ? AND key = ?`, bucket, key)
 	return err
 }
 
 func (s *Store) UpsertObjectReplica(ctx context.Context, replica domain.ObjectReplica) error {
+	query, args := replicaUpsert(replica)
+	_, err := s.exec(ctx, query, args...)
+	return err
+}
+
+func replicaUpsert(replica domain.ObjectReplica) (string, []any) {
 	now := time.Now().UTC()
 	if replica.CreatedAt.IsZero() {
 		replica.CreatedAt = now
@@ -1109,9 +1250,9 @@ func (s *Store) UpsertObjectReplica(ctx context.Context, replica domain.ObjectRe
 	if replica.NextAttemptAt.IsZero() {
 		replica.NextAttemptAt = now
 	}
-	_, err := s.exec(ctx, `
-INSERT INTO object_replicas (bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	return `
+INSERT INTO object_replicas (bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, generation, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(bucket, key, provider_account_id) DO UPDATE SET
   remote_bucket=excluded.remote_bucket,
   remote_key=excluded.remote_key,
@@ -1123,13 +1264,13 @@ ON CONFLICT(bucket, key, provider_account_id) DO UPDATE SET
   attempts=excluded.attempts,
   max_attempts=excluded.max_attempts,
   next_attempt_at=excluded.next_attempt_at,
+  generation=excluded.generation,
   updated_at=excluded.updated_at
-`, replica.Bucket, replica.Key, replica.ProviderAccountID, replica.RemoteBucket, replica.RemoteKey, replica.Size, replica.ETag, replica.ChecksumSHA256, replica.Status, replica.Error, replica.Attempts, replica.MaxAttempts, replica.NextAttemptAt.Format(time.RFC3339Nano), replica.CreatedAt.Format(time.RFC3339Nano), replica.UpdatedAt.Format(time.RFC3339Nano))
-	return err
+`, []any{replica.Bucket, replica.Key, replica.ProviderAccountID, replica.RemoteBucket, replica.RemoteKey, replica.Size, replica.ETag, replica.ChecksumSHA256, replica.Status, replica.Error, replica.Attempts, replica.MaxAttempts, replica.NextAttemptAt.Format(time.RFC3339Nano), replica.Generation, replica.CreatedAt.Format(time.RFC3339Nano), replica.UpdatedAt.Format(time.RFC3339Nano)}
 }
 
 func (s *Store) ListObjectReplicas(ctx context.Context, bucket, key string) ([]domain.ObjectReplica, error) {
-	rows, err := s.query(ctx, `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, created_at, updated_at FROM object_replicas WHERE bucket = ? AND key = ? ORDER BY provider_account_id ASC`, bucket, key)
+	rows, err := s.query(ctx, `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, generation, created_at, updated_at FROM object_replicas WHERE bucket = ? AND key = ? ORDER BY provider_account_id ASC`, bucket, key)
 	if err != nil {
 		return nil, err
 	}
@@ -1211,11 +1352,6 @@ func (s *Store) TouchObjectReplica(ctx context.Context, bucket, key, providerID 
 	return nil
 }
 
-func (s *Store) DeleteObjectReplicas(ctx context.Context, bucket, key string) error {
-	_, err := s.exec(ctx, `DELETE FROM object_replicas WHERE bucket = ? AND key = ?`, bucket, key)
-	return err
-}
-
 func (s *Store) ListProviderBucketUsage(ctx context.Context) ([]domain.ProviderBucketUsage, error) {
 	rows, err := s.query(ctx, `SELECT provider_account_id, bucket, COUNT(*), COALESCE(SUM(size), 0) FROM objects GROUP BY provider_account_id, bucket ORDER BY provider_account_id ASC, bucket ASC`)
 	if err != nil {
@@ -1242,11 +1378,14 @@ func (s *Store) CreateAuditEvent(ctx context.Context, event domain.AuditEvent) e
 	if event.CreatedAt.IsZero() {
 		event.CreatedAt = time.Now().UTC()
 	}
-	_, err := s.exec(ctx, `
-INSERT INTO audit_events (id, actor, action, bucket, key, target_id, detail, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-`, event.ID, event.Actor, event.Action, event.Bucket, event.Key, event.TargetID, event.Detail, event.CreatedAt.Format(time.RFC3339Nano))
+	_, err := s.exec(ctx, auditEventInsert, auditEventRow(event)...)
 	return err
+}
+
+const auditEventInsert = `INSERT INTO audit_events (id, actor, action, bucket, key, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+
+func auditEventRow(event domain.AuditEvent) []any {
+	return []any{event.ID, event.Actor, event.Action, event.Bucket, event.Key, event.TargetID, event.Detail, event.CreatedAt.Format(time.RFC3339Nano)}
 }
 
 func (s *Store) ListAuditEvents(ctx context.Context, limit int) ([]domain.AuditEvent, error) {
@@ -1277,14 +1416,18 @@ func (s *Store) CreateMultipartUpload(ctx context.Context, upload domain.Multipa
 		upload.CreatedAt = now
 	}
 	upload.UpdatedAt = now
-	_, err := s.exec(ctx, `INSERT INTO multipart_uploads (upload_id, bucket, key, content_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, upload.UploadID, upload.Bucket, upload.Key, upload.ContentType, upload.CreatedAt.Format(time.RFC3339Nano), upload.UpdatedAt.Format(time.RFC3339Nano))
-	return err
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO multipart_uploads (upload_id, bucket, key, content_type, created_at, updated_at, headers_json, metadata_json, tags_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`), upload.UploadID, upload.Bucket, upload.Key, upload.ContentType, upload.CreatedAt.Format(time.RFC3339Nano), upload.UpdatedAt.Format(time.RFC3339Nano), encodeStringMap(upload.Headers), encodeStringMap(upload.Metadata), encodeStringMap(upload.Tags)); err != nil {
+			return err
+		}
+		return s.requireBucket(ctx, tx, upload.Bucket)
+	})
 }
 
 func (s *Store) GetMultipartUpload(ctx context.Context, uploadID string) (domain.MultipartUpload, error) {
 	var upload domain.MultipartUpload
-	var created, updated string
-	err := s.queryRow(ctx, `SELECT upload_id, bucket, key, content_type, created_at, updated_at FROM multipart_uploads WHERE upload_id = ?`, uploadID).Scan(&upload.UploadID, &upload.Bucket, &upload.Key, &upload.ContentType, &created, &updated)
+	var created, updated, headers, metadata, tags string
+	err := s.queryRow(ctx, `SELECT upload_id, bucket, key, content_type, created_at, updated_at, headers_json, metadata_json, tags_json FROM multipart_uploads WHERE upload_id = ?`, uploadID).Scan(&upload.UploadID, &upload.Bucket, &upload.Key, &upload.ContentType, &created, &updated, &headers, &metadata, &tags)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.MultipartUpload{}, ErrNotFound
 	}
@@ -1293,6 +1436,7 @@ func (s *Store) GetMultipartUpload(ctx context.Context, uploadID string) (domain
 	}
 	upload.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	upload.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	upload.Headers, upload.Metadata, upload.Tags = decodeStringMap(headers), decodeStringMap(metadata), decodeStringMap(tags)
 	return upload, nil
 }
 
@@ -1368,10 +1512,11 @@ func scanProvider(row scanner) (domain.ProviderAccount, error) {
 
 func scanObject(row scanner) (domain.ObjectRecord, error) {
 	var obj domain.ObjectRecord
-	var created, updated string
-	if err := row.Scan(&obj.Bucket, &obj.Key, &obj.ProviderAccountID, &obj.RemoteBucket, &obj.RemoteKey, &obj.Size, &obj.ContentType, &obj.ETag, &obj.ChecksumSHA256, &obj.ReplicaStatus, &created, &updated); err != nil {
+	var created, updated, headers string
+	if err := row.Scan(&obj.Bucket, &obj.Key, &obj.ProviderAccountID, &obj.RemoteBucket, &obj.RemoteKey, &obj.Size, &obj.ContentType, &obj.ETag, &obj.ChecksumSHA256, &obj.ReplicaStatus, &obj.Generation, &created, &updated, &obj.S3ETag, &headers); err != nil {
 		return obj, err
 	}
+	obj.Headers = decodeStringMap(headers)
 	obj.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	obj.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 	return obj, nil
@@ -1380,14 +1525,14 @@ func scanObject(row scanner) (domain.ObjectRecord, error) {
 func scanObjectWithProvider(row scanner) (domain.ObjectRecord, domain.ProviderAccount, error) {
 	var obj domain.ObjectRecord
 	var account domain.ProviderAccount
-	var objectCreated, objectUpdated string
+	var objectCreated, objectUpdated, objectHeaders string
 	var providerKind string
 	var providerEnabled int
 	var providerSettingsJSON string
 	var providerCreated, providerUpdated, unavailableUntil, quotaCheckedAt string
 	if err := row.Scan(
 		&obj.Bucket, &obj.Key, &obj.ProviderAccountID, &obj.RemoteBucket, &obj.RemoteKey, &obj.Size,
-		&obj.ContentType, &obj.ETag, &obj.ChecksumSHA256, &obj.ReplicaStatus, &objectCreated, &objectUpdated,
+		&obj.ContentType, &obj.ETag, &obj.ChecksumSHA256, &obj.ReplicaStatus, &obj.Generation, &objectCreated, &objectUpdated, &obj.S3ETag, &objectHeaders,
 		&account.ID, &account.Name, &providerKind, &account.Endpoint, &account.Region, &account.Bucket,
 		&account.AccessKey, &account.SecretEncrypted, &account.CapacityBytes, &account.UsedBytes,
 		&account.RemoteCapacityBytes, &account.RemoteUsedBytes, &account.ReservedBytes,
@@ -1397,6 +1542,7 @@ func scanObjectWithProvider(row scanner) (domain.ObjectRecord, domain.ProviderAc
 	); err != nil {
 		return obj, account, err
 	}
+	obj.Headers = decodeStringMap(objectHeaders)
 	obj.CreatedAt, _ = time.Parse(time.RFC3339Nano, objectCreated)
 	obj.UpdatedAt, _ = time.Parse(time.RFC3339Nano, objectUpdated)
 	account.Kind = domain.ProviderKind(providerKind)
@@ -1415,7 +1561,7 @@ func scanObjectWithProvider(row scanner) (domain.ObjectRecord, domain.ProviderAc
 func scanObjectReplica(row scanner) (domain.ObjectReplica, error) {
 	var replica domain.ObjectReplica
 	var created, updated, nextAttempt string
-	if err := row.Scan(&replica.Bucket, &replica.Key, &replica.ProviderAccountID, &replica.RemoteBucket, &replica.RemoteKey, &replica.Size, &replica.ETag, &replica.ChecksumSHA256, &replica.Status, &replica.Error, &replica.Attempts, &replica.MaxAttempts, &nextAttempt, &created, &updated); err != nil {
+	if err := row.Scan(&replica.Bucket, &replica.Key, &replica.ProviderAccountID, &replica.RemoteBucket, &replica.RemoteKey, &replica.Size, &replica.ETag, &replica.ChecksumSHA256, &replica.Status, &replica.Error, &replica.Attempts, &replica.MaxAttempts, &nextAttempt, &replica.Generation, &created, &updated); err != nil {
 		return replica, err
 	}
 	replica.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
@@ -1621,4 +1767,44 @@ func parseOptionalTime(value string) time.Time {
 	}
 	parsed, _ := time.Parse(time.RFC3339Nano, value)
 	return parsed
+}
+
+func encodeStringMap(value map[string]string) string {
+	// A map of strings always marshals.
+	encoded, _ := json.Marshal(nonNilStringMap(value))
+	return string(encoded)
+}
+
+func decodeStringMap(encoded string) map[string]string {
+	var value map[string]string
+	if json.Unmarshal([]byte(encoded), &value) != nil || len(value) == 0 {
+		return nil
+	}
+	return value
+}
+
+// keyColumn is the object key as listings compare and order it. S3 uses UTF-8
+// binary order, which is what SQLite does; PostgreSQL would otherwise apply the
+// collation of the database.
+func (s *Store) keyColumn() string {
+	if s.dialect == dialectPostgres {
+		return `key COLLATE "C"`
+	}
+	return `key`
+}
+
+// prefixEnd returns the first string, in binary order, after every string that
+// starts with prefix.
+func prefixEnd(prefix string) (string, bool) {
+	runes := []rune(prefix)
+	for i := len(runes) - 1; i >= 0; i-- {
+		next := runes[i] + 1
+		if next >= 0xD800 && next <= 0xDFFF {
+			next = 0xE000
+		}
+		if next <= utf8.MaxRune {
+			return string(runes[:i]) + string(next), true
+		}
+	}
+	return "", false
 }

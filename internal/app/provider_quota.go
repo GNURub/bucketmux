@@ -70,7 +70,15 @@ func (s *Service) ReconcileProviderQuota(ctx context.Context, providerID string)
 			return domain.ProviderQuota{}, err
 		}
 	}
-	if lister, ok := adapter.(provider.ObjectLister); ok && account.Bucket != "" {
+	if reporter, ok := adapter.(provider.UsageReporter); ok {
+		used, err := reporter.UsedBytes(ctx, account)
+		if err != nil {
+			return domain.ProviderQuota{}, err
+		}
+		if err := s.Store.SetProviderUsage(ctx, account.ID, used, "remote-inventory", checkedAt); err != nil {
+			return domain.ProviderQuota{}, err
+		}
+	} else if lister, ok := adapter.(provider.ObjectLister); ok && account.Bucket != "" {
 		var used int64
 		token := ""
 		for {

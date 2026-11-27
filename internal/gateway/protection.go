@@ -2,11 +2,12 @@ package gateway
 
 import (
 	"encoding/xml"
+	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gnurub/bucketmux/internal/app"
 	"github.com/gnurub/bucketmux/internal/domain"
 )
 
@@ -46,24 +47,42 @@ func (h *Handler) putBucketVersioning(w http.ResponseWriter, r *http.Request, bu
 		return
 	}
 	bucket.VersioningEnabled = request.Status == "Enabled"
-	if err := h.svc.Store.UpsertBucket(r.Context(), bucket); err != nil {
-		writeS3Error(w, http.StatusInternalServerError, "InternalError", err.Error())
+	if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
+		writeBucketSaveError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
 type objectLockConfiguration struct {
-	XMLName           xml.Name `xml:"ObjectLockConfiguration"`
-	Xmlns             string   `xml:"xmlns,attr,omitempty"`
-	ObjectLockEnabled string   `xml:"ObjectLockEnabled,omitempty"`
-	Rule              *struct {
-		DefaultRetention struct {
-			Mode  string `xml:"Mode"`
-			Days  int    `xml:"Days,omitempty"`
-			Years int    `xml:"Years,omitempty"`
-		} `xml:"DefaultRetention"`
-	} `xml:"Rule,omitempty"`
+	XMLName           xml.Name        `xml:"ObjectLockConfiguration"`
+	Xmlns             string          `xml:"xmlns,attr,omitempty"`
+	ObjectLockEnabled string          `xml:"ObjectLockEnabled,omitempty"`
+	Rule              *objectLockRule `xml:"Rule,omitempty"`
+}
+
+type objectLockRule struct {
+	DefaultRetention defaultRetention `xml:"DefaultRetention"`
+}
+
+type defaultRetention struct {
+	Mode string `xml:"Mode"`
+	// The periods are pointers so that a present zero is told apart from an
+	// absent element.
+	Days  *int `xml:"Days,omitempty"`
+	Years *int `xml:"Years,omitempty"`
+}
+
+// periodDays returns the retention period in days. Exactly one of Days and
+// Years must be set, within the S3 limit of 100 years.
+func (r defaultRetention) periodDays() (int, bool) {
+	switch {
+	case r.Days != nil && r.Years == nil:
+		return *r.Days, *r.Days > 0 && *r.Days <= domain.MaxRetentionDays
+	case r.Years != nil && r.Days == nil && *r.Years > 0 && *r.Years <= domain.MaxRetentionDays/365:
+		return *r.Years * 365, true
+	}
+	return 0, false
 }
 
 func (h *Handler) getBucketObjectLock(w http.ResponseWriter, r *http.Request, bucketName string) {
@@ -77,15 +96,7 @@ func (h *Handler) getBucketObjectLock(w http.ResponseWriter, r *http.Request, bu
 		response.ObjectLockEnabled = "Enabled"
 	}
 	if bucket.DefaultRetentionDays > 0 {
-		response.Rule = &struct {
-			DefaultRetention struct {
-				Mode  string `xml:"Mode"`
-				Days  int    `xml:"Days,omitempty"`
-				Years int    `xml:"Years,omitempty"`
-			} `xml:"DefaultRetention"`
-		}{}
-		response.Rule.DefaultRetention.Mode = bucket.DefaultRetentionMode
-		response.Rule.DefaultRetention.Days = bucket.DefaultRetentionDays
+		response.Rule = &objectLockRule{DefaultRetention: defaultRetention{Mode: bucket.DefaultRetentionMode, Days: &bucket.DefaultRetentionDays}}
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	_ = xml.NewEncoder(w).Encode(response)
@@ -114,19 +125,28 @@ func (h *Handler) putBucketObjectLock(w http.ResponseWriter, r *http.Request, bu
 			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "retention Mode must be GOVERNANCE or COMPLIANCE")
 			return
 		}
-		days := request.Rule.DefaultRetention.Days + request.Rule.DefaultRetention.Years*365
-		if days <= 0 {
-			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "retention Days or Years must be positive")
+		days, ok := request.Rule.DefaultRetention.periodDays()
+		if !ok {
+			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "set either retention Days (1-36500) or Years (1-100)")
 			return
 		}
 		bucket.DefaultRetentionMode = mode
 		bucket.DefaultRetentionDays = days
 	}
-	if err := h.svc.Store.UpsertBucket(r.Context(), bucket); err != nil {
-		writeS3Error(w, http.StatusInternalServerError, "InternalError", err.Error())
+	if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
+		writeBucketSaveError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func writeBucketSaveError(w http.ResponseWriter, err error) {
+	if errors.Is(err, app.ErrInvalidBucketState) {
+		writeS3Error(w, http.StatusConflict, "InvalidBucketState", err.Error())
+		return
+	}
+	logInternalError(w, err)
+	writeS3Error(w, http.StatusInternalServerError, "InternalError", internalErrorMessage)
 }
 
 type retentionConfiguration struct {
@@ -146,7 +166,7 @@ func (h *Handler) getObjectRetention(w http.ResponseWriter, r *http.Request, buc
 	_ = xml.NewEncoder(w).Encode(retentionConfiguration{Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/", Mode: object.RetentionMode, RetainUntilDate: object.RetainUntil.UTC().Format(time.RFC3339)})
 }
 
-func (h *Handler) putObjectRetention(w http.ResponseWriter, r *http.Request, bucket, key string) {
+func (h *Handler) putObjectRetention(w http.ResponseWriter, r *http.Request, bucket, key string, principal Principal) {
 	var request retentionConfiguration
 	if err := xml.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
 		writeS3Error(w, http.StatusBadRequest, "MalformedXML", err.Error())
@@ -154,19 +174,16 @@ func (h *Handler) putObjectRetention(w http.ResponseWriter, r *http.Request, buc
 	}
 	mode := strings.ToUpper(request.Mode)
 	retainUntil, err := time.Parse(time.RFC3339, request.RetainUntilDate)
-	if err != nil || (mode != "GOVERNANCE" && mode != "COMPLIANCE") || !retainUntil.After(time.Now().UTC()) {
+	if err != nil || (mode != "GOVERNANCE" && mode != "COMPLIANCE") || !retainUntil.After(time.Now().UTC()) || !domain.StorableRetainUntil(retainUntil) {
 		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "retention requires a future RFC3339 date and GOVERNANCE or COMPLIANCE mode")
 		return
 	}
-	versionID := r.URL.Query().Get("versionId")
-	object, err := h.svc.GetProtectedObject(r.Context(), bucket, key, versionID)
-	if err != nil {
-		h.writeObjectError(w, err)
+	bypass, allowed := bypassGovernance(r, principal, bucket, key)
+	if !allowed {
+		writeS3Error(w, http.StatusForbidden, "AccessDenied", "credential cannot bypass governance retention")
 		return
 	}
-	object.RetentionMode = mode
-	object.RetainUntil = retainUntil
-	if err := h.svc.UpdateObjectProtection(r.Context(), object, strings.EqualFold(r.Header.Get("X-Amz-Bypass-Governance-Retention"), "true")); err != nil {
+	if err := h.svc.SetObjectRetention(r.Context(), bucket, key, r.URL.Query().Get("versionId"), mode, retainUntil, bypass); err != nil {
 		h.writeObjectError(w, err)
 		return
 	}
@@ -199,14 +216,7 @@ func (h *Handler) putObjectLegalHold(w http.ResponseWriter, r *http.Request, buc
 		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "legal hold Status must be ON or OFF")
 		return
 	}
-	versionID := r.URL.Query().Get("versionId")
-	object, err := h.svc.GetProtectedObject(r.Context(), bucket, key, versionID)
-	if err != nil {
-		h.writeObjectError(w, err)
-		return
-	}
-	object.LegalHold = request.Status == "ON"
-	if err := h.svc.UpdateObjectProtection(r.Context(), object, false); err != nil {
+	if err := h.svc.SetObjectLegalHold(r.Context(), bucket, key, r.URL.Query().Get("versionId"), request.Status == "ON"); err != nil {
 		h.writeObjectError(w, err)
 		return
 	}
@@ -214,14 +224,21 @@ func (h *Handler) putObjectLegalHold(w http.ResponseWriter, r *http.Request, buc
 }
 
 type listVersionsResult struct {
-	XMLName       xml.Name            `xml:"ListVersionsResult"`
-	Xmlns         string              `xml:"xmlns,attr"`
-	Name          string              `xml:"Name"`
-	Prefix        string              `xml:"Prefix"`
-	MaxKeys       int                 `xml:"MaxKeys"`
-	IsTruncated   bool                `xml:"IsTruncated"`
-	Versions      []versionEntry      `xml:"Version,omitempty"`
-	DeleteMarkers []deleteMarkerEntry `xml:"DeleteMarker,omitempty"`
+	XMLName             xml.Name            `xml:"ListVersionsResult"`
+	Xmlns               string              `xml:"xmlns,attr"`
+	Name                string              `xml:"Name"`
+	Prefix              string              `xml:"Prefix"`
+	KeyMarker           string              `xml:"KeyMarker"`
+	VersionIDMarker     string              `xml:"VersionIdMarker"`
+	NextKeyMarker       string              `xml:"NextKeyMarker,omitempty"`
+	NextVersionIDMarker string              `xml:"NextVersionIdMarker,omitempty"`
+	Delimiter           string              `xml:"Delimiter,omitempty"`
+	MaxKeys             int                 `xml:"MaxKeys"`
+	EncodingType        string              `xml:"EncodingType,omitempty"`
+	IsTruncated         bool                `xml:"IsTruncated"`
+	Versions            []versionEntry      `xml:"Version,omitempty"`
+	DeleteMarkers       []deleteMarkerEntry `xml:"DeleteMarker,omitempty"`
+	CommonPrefixes      []commonPrefixEntry `xml:"CommonPrefixes,omitempty"`
 }
 
 type versionEntry struct {
@@ -239,32 +256,6 @@ type deleteMarkerEntry struct {
 	VersionID    string `xml:"VersionId"`
 	IsLatest     bool   `xml:"IsLatest"`
 	LastModified string `xml:"LastModified"`
-}
-
-func (h *Handler) listObjectVersions(w http.ResponseWriter, r *http.Request, bucket string) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("max-keys"))
-	if limit <= 0 || limit > 1000 {
-		limit = 1000
-	}
-	prefix := r.URL.Query().Get("prefix")
-	versions, err := h.svc.Store.ListObjectVersions(r.Context(), bucket, prefix, limit)
-	if err != nil {
-		h.writeObjectError(w, err)
-		return
-	}
-	response := listVersionsResult{Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/", Name: bucket, Prefix: prefix, MaxKeys: limit}
-	latestSeen := map[string]bool{}
-	for _, object := range versions {
-		latest := !latestSeen[object.Key]
-		latestSeen[object.Key] = true
-		if object.IsDeleteMarker {
-			response.DeleteMarkers = append(response.DeleteMarkers, deleteMarkerEntry{Key: object.Key, VersionID: object.VersionID, IsLatest: latest, LastModified: object.CreatedAt.UTC().Format(time.RFC3339)})
-		} else {
-			response.Versions = append(response.Versions, versionEntry{Key: object.Key, VersionID: object.VersionID, IsLatest: latest, LastModified: object.CreatedAt.UTC().Format(time.RFC3339), ETag: object.ETag, Size: object.Size, StorageClass: "STANDARD"})
-		}
-	}
-	w.Header().Set("Content-Type", "application/xml")
-	_ = xml.NewEncoder(w).Encode(response)
 }
 
 func writeObjectLockHeaders(w http.ResponseWriter, object domain.ObjectRecord) {

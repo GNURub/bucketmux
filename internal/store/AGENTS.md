@@ -12,6 +12,12 @@
 | Schema migrations | `store.go:migrate` | Creates tables/indexes and adds legacy columns. |
 | SQL dialect handling | `store.go:rebind` | `?` placeholders become `$N` for Postgres. |
 | Provider/bucket/object CRUD | `store.go` | `UpsertProvider`, `UpsertBucket`, `PutObject`; `GetObjectWithProvider` is the joined gateway hot path. |
+| Atomic index changes | `object_changes.go` | Generation compare-and-swap; releases blobs in the same transaction. |
+| Lock-state CAS | `lockstate.go` | Conditional version delete/restore/refresh and the locked `RewriteObjectAttributes`. |
+| Inventory import | `tombstones.go` | `ImportObject` is atomic with usage and checks tombstones and cleanups. |
+| Bucket deletion | `bucket_delete.go` | Emptiness check under the bucket row lock; `requireBucket` guard for writers. |
+| Version paging | `version_listing.go` | `VersionsByKey` never splits the versions of a key. |
+| Cleanup outbox | `blobs.go` | `blob_cleanups` intents, claims, quota release, reference candidates. |
 | Worker claims | `store.go` | Atomic hook/replica/migration claims plus stale-running recovery. |
 | Multipart records | `store.go` | `CreateMultipartUpload`, `UpsertMultipartPart`, cleanup. |
 | Hooks/audit/usage | `store.go` | Hook deliveries, audit log, provider usage. |
@@ -22,6 +28,8 @@
 - Schema migration runs at startup; additions currently use `CREATE TABLE IF NOT EXISTS` and `addColumnIfMissing`.
 - Upserts use `ON CONFLICT ... DO UPDATE` patterns that must remain Turso/Postgres compatible.
 - Timestamps are stored as RFC3339Nano strings.
+- Byte, size and quota columns are `BIGINT`; list new ones in `byteColumns` for the PostgreSQL upgrade. Cast bare parameters compared with integer literals (`CAST(? AS BIGINT) <= 0`), or PostgreSQL infers `int4`.
+- `objects.generation` and `object_replicas.generation` are empty on rows from older releases, so the compare-and-swap also matches location and ETag.
 - Booleans are stored as integer `0/1` via `boolToInt`.
 - JSON/array/map fields are TEXT columns ending in `_json`.
 - Encrypted secrets use `secret_encrypted` or `headers_encrypted`; encryption happens in `app`, not store.
@@ -32,6 +40,14 @@
 
 ## ANTI-PATTERNS
 
+- Do not add a row to a bucket without calling `requireBucket` in the same transaction, after its first write; `DeleteBucket` relies on it. New bucket-bound tables also belong in `bucketContents`.
+- Do not order or compare keys with plain `key` in listings; use `keyColumn()` (PostgreSQL needs `COLLATE "C"`). Do not match prefixes with `LIKE`.
+- `s3_etag` is empty on older rows. Moving content must keep the client ETag (`pinClientETag`).
+- Do not change or destroy retention or legal hold with an unconditional write: every such write compares the lock state its author read.
+- `object_attributes` rows are removed with their `objects` row, so check them after taking the row lock and before deleting or swapping it.
+- Lock the current `objects` row before version rows.
+- Do not remove a row that references a blob without enqueueing its cleanup in the same transaction.
+- Start transactions with a write to avoid read-to-write upgrades.
 - Do not use Postgres-only SQL unless Turso compatibility is intentionally changed everywhere.
 - Do not add raw `$1` placeholders; `rebind` is the portability layer.
 - Do not silently add columns without considering both dialects and startup migration behavior.

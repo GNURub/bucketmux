@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/gnurub/bucketmux/internal/config"
 	"github.com/gnurub/bucketmux/internal/domain"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 func TestLocalInventoryImportAndReconcile(t *testing.T) {
@@ -53,14 +56,42 @@ func TestLocalInventoryImportAndReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = body.Close()
+	// A blob that the index already references is never imported again, so the
+	// mapping is exercised with a blob that is still unknown.
+	unmanagedPath := filepath.Join(providerRoot, "archive", "unmanaged", "new.txt")
+	if err := os.MkdirAll(filepath.Dir(unmanagedPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unmanagedPath, []byte("catalog-only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	mapped, err := svc.CreateInventoryJob(t.Context(), CreateInventoryJobInput{ProviderAccountID: "external-local", Bucket: "catalog", RemoteBucket: "archive", Mode: domain.InventoryModeImport})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mapped = waitInventoryJob(t, svc, mapped.ID)
-	mappedObject, err := svc.Store.GetObject(t.Context(), "catalog", "existing/report.txt")
+	if _, err := svc.Store.GetObject(t.Context(), "catalog", "existing/report.txt"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("already referenced blob was imported twice: err=%v", err)
+	}
+	if mapped.DiscoveredObjects != 2 || mapped.ImportedObjects != 1 {
+		t.Fatalf("mapped job=%+v", mapped)
+	}
+	account, err := svc.Store.GetProvider(t.Context(), "external-local")
+	if err != nil || account.UsedBytes != int64(len("already-there")+len("catalog-only")) {
+		t.Fatalf("used_bytes=%d err=%v", account.UsedBytes, err)
+	}
+	mappedObject, err := svc.Store.GetObject(t.Context(), "catalog", "unmanaged/new.txt")
 	if err != nil || mapped.Status != domain.InventoryStatusCompleted || mapped.RemoteBucket != "archive" || mappedObject.RemoteBucket != "archive" {
 		t.Fatalf("mapped job=%+v object=%+v err=%v", mapped, mappedObject, err)
+	}
+	mappedBody, _, err := svc.GetObject(t.Context(), "catalog", "unmanaged/new.txt")
+	if err != nil {
+		t.Fatalf("mapped import is not readable: %v", err)
+	}
+	mappedData, err := io.ReadAll(mappedBody)
+	_ = mappedBody.Close()
+	if err != nil || string(mappedData) != "catalog-only" {
+		t.Fatalf("mapped content=%q err=%v", mappedData, err)
 	}
 
 	if err := os.Remove(objectPath); err != nil {

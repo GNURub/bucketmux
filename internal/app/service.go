@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"slices"
@@ -31,6 +33,15 @@ type Service struct {
 	Router      *placement.PlacementRouter
 	Config      config.Config
 	WASMRuntime wasmplugin.Executor
+	// MinMultipartPartBytes overrides the minimum size of non-final multipart
+	// parts. Zero means S3MinMultipartPartBytes; only tests set it.
+	MinMultipartPartBytes int64
+
+	keyLocks keyedMutex
+	bucketMu sync.Mutex
+	// blobIntentRenewEvery overrides how often running uploads renew their
+	// write intent.
+	blobIntentRenewEvery time.Duration
 
 	Coordinator     coordination.Coordinator
 	WorkerLeaseTTL  time.Duration
@@ -129,6 +140,9 @@ func NewService(ctx context.Context, cfg config.Config) (*Service, error) {
 		svc.StartLifecycleWorker(workerCtx)
 	})
 	svc.workerWG.Go(func() {
+		svc.StartBlobCleanupWorker(workerCtx)
+	})
+	svc.workerWG.Go(func() {
 		svc.StartQuotaReconciliationWorker(workerCtx)
 	})
 	if cfg.WASMPlugins.Enabled {
@@ -160,6 +174,7 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 		if errors.Is(err, store.ErrNotFound) {
 			bucket = domain.Bucket{Name: b.Name}
 		}
+		persistedLock := bucket.ObjectLockEnabled
 		bucket.ReplicationEnabled = len(replicationProviderIDs) > 0 || b.ReplicationEnabled
 		bucket.ReplicationProviderIDs = replicationProviderIDs
 		if b.VersioningEnabled != nil {
@@ -179,6 +194,23 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 		}
 		if b.DefaultRetentionDays != nil {
 			bucket.DefaultRetentionDays = *b.DefaultRetentionDays
+		}
+		// Object lock is never disabled and always implies versioning. Resolve
+		// contradictions in that direction instead of refusing to start.
+		if persistedLock && !bucket.ObjectLockEnabled {
+			log.Printf("bootstrap bucket %s: keeping object lock enabled; it cannot be disabled", b.Name)
+			bucket.ObjectLockEnabled = true
+		}
+		if bucket.ObjectLockEnabled && !bucket.VersioningEnabled {
+			log.Printf("bootstrap bucket %s: enabling versioning because object lock requires it", b.Name)
+			bucket.VersioningEnabled = true
+		}
+		// Only values this configuration sets are refused. Bad values already
+		// stored make uploads fail instead of stopping the service.
+		if b.DefaultRetentionMode != nil || b.DefaultRetentionDays != nil {
+			if err := domain.ValidateDefaultRetention(bucket.DefaultRetentionMode, bucket.DefaultRetentionDays); err != nil {
+				return fmt.Errorf("bootstrap bucket %s: %w", b.Name, err)
+			}
 		}
 		if b.LifecycleRules != nil {
 			bucket.LifecycleRules = make([]domain.LifecycleRule, 0, len(b.LifecycleRules))
@@ -231,42 +263,68 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	if input.Size > s.Config.Server.MaxUploadBytes {
 		return domain.ObjectRecord{}, fmt.Errorf("%w: maximum is %d bytes", ErrUploadTooLarge, s.Config.Server.MaxUploadBytes)
 	}
-	bucket, err := s.ensureBucket(ctx, input.Bucket)
-	if err != nil {
-		return domain.ObjectRecord{}, err
+	if (input.RetentionMode == "") != input.RetainUntil.IsZero() {
+		return domain.ObjectRecord{}, fmt.Errorf("%w: retention mode and retain-until date must be set together", ErrInvalidObjectLockRequest)
 	}
-	existing, existingErr := s.Store.GetObject(ctx, input.Bucket, input.Key)
-	isNewObject := errors.Is(existingErr, store.ErrNotFound)
-	if existingErr == nil {
-		_ = s.Store.HydrateObjectAttributes(ctx, &existing)
-	}
-	if bucket.VersioningEnabled {
-		input.RemoteKey = ".bucketmux/versions/" + randomIdentifier("", 12) + "/" + strings.TrimLeft(input.Key, "/")
-	}
-	if bucket.ObjectLockEnabled && input.RetentionMode == "" && bucket.DefaultRetentionDays > 0 {
-		input.RetentionMode = strings.ToUpper(bucket.DefaultRetentionMode)
-		input.RetainUntil = time.Now().UTC().Add(time.Duration(bucket.DefaultRetentionDays) * 24 * time.Hour)
-	}
-	if (input.RetentionMode != "" || !input.RetainUntil.IsZero() || input.LegalHold) && !bucket.ObjectLockEnabled {
-		return domain.ObjectRecord{}, fmt.Errorf("object lock is not enabled for bucket")
-	}
-	if input.RetentionMode != "" && input.RetentionMode != "GOVERNANCE" && input.RetentionMode != "COMPLIANCE" {
-		return domain.ObjectRecord{}, fmt.Errorf("retention mode must be GOVERNANCE or COMPLIANCE")
+	if input.RetentionMode != "" && !validRetentionMode(input.RetentionMode) {
+		return domain.ObjectRecord{}, fmt.Errorf("%w: retention mode must be GOVERNANCE or COMPLIANCE", ErrInvalidObjectLockRequest)
 	}
 	if input.RetentionMode != "" && !input.RetainUntil.After(time.Now().UTC()) {
-		return domain.ObjectRecord{}, fmt.Errorf("retain-until date must be in the future")
+		return domain.ObjectRecord{}, fmt.Errorf("%w: retain-until date must be in the future", ErrInvalidObjectLockRequest)
+	}
+	if !domain.StorableRetainUntil(input.RetainUntil) && !input.RetainUntil.IsZero() {
+		return domain.ObjectRecord{}, fmt.Errorf("%w: retain-until date is out of range", ErrInvalidObjectLockRequest)
 	}
 	spool, cleanup, err := s.spoolUpload(body)
 	if err != nil {
 		return domain.ObjectRecord{}, err
 	}
 	defer cleanup()
+	// The body is spooled before locking so that a slow client never blocks
+	// other writers of the same key.
+	unlock, err := s.keyLocks.lock(ctx, input.Bucket, input.Key)
+	if err != nil {
+		return domain.ObjectRecord{}, err
+	}
+	defer unlock()
+	// Bucket settings are read under the lock: they may change during a long
+	// upload.
+	bucket, err := s.ensureBucket(ctx, input.Bucket)
+	if err != nil {
+		return domain.ObjectRecord{}, err
+	}
+	existing, isNewObject, err := s.loadWritableObject(ctx, bucket, input.Key)
+	if err != nil {
+		return domain.ObjectRecord{}, err
+	}
+	if err := checkWriteCondition(input.Condition, existing, !isNewObject); err != nil {
+		return domain.ObjectRecord{}, err
+	}
+	if bucket.ObjectLockEnabled && input.RetentionMode == "" {
+		// Stored settings that cannot be applied must not yield an unprotected
+		// object.
+		if err := domain.ValidateDefaultRetention(bucket.DefaultRetentionMode, bucket.DefaultRetentionDays); err != nil {
+			return domain.ObjectRecord{}, fmt.Errorf("%w: bucket %q: %v", ErrInvalidBucketState, bucket.Name, err)
+		}
+		if bucket.DefaultRetentionDays > 0 {
+			input.RetentionMode = strings.ToUpper(bucket.DefaultRetentionMode)
+			input.RetainUntil = time.Now().UTC().AddDate(0, 0, bucket.DefaultRetentionDays)
+		}
+	}
+	if (input.RetentionMode != "" || input.LegalHold) && !bucket.ObjectLockEnabled {
+		return domain.ObjectRecord{}, fmt.Errorf("%w: object lock is not enabled for bucket", ErrInvalidObjectLockRequest)
+	}
 	input.Size = spool.size
 	input.ChecksumSHA256 = spool.checksumSHA256
+	clientETag := quotedHex(spool.md5)
+	if input.ETagOverride != nil {
+		clientETag = input.ETagOverride()
+	}
 
 	excluded := map[string]bool{}
 	var primary domain.ProviderAccount
 	var stored domain.StoredObject
+	var intentID string
 	for {
 		primary, err = s.Router.Choose(ctx, input, excluded)
 		if err != nil {
@@ -286,12 +344,14 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			continue
 		}
 		if err := spool.rewind(); err != nil {
-			_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+			s.releaseReservation(ctx, reservation.ID)
 			return domain.ObjectRecord{}, err
 		}
-		stored, err = s.putUploadSpoolOnProvider(ctx, primary, input, spool)
+		stored, intentID, err = s.writeBlob(ctx, primary, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+			return s.putUploadSpoolOnProvider(ctx, primary, attempt, spool)
+		})
 		if err != nil {
-			_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+			s.releaseReservation(ctx, reservation.ID)
 			s.recordProviderWriteFailure(ctx, primary, err)
 			if provider.FailoverEligible(err) {
 				excluded[primary.ID] = true
@@ -299,15 +359,22 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			}
 			return domain.ObjectRecord{}, err
 		}
-		if err := s.Store.CommitProviderReservation(ctx, reservation.ID, stored.Size); err != nil {
-			_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
-			if account, adapter, adapterErr := s.providerForReplica(ctx, primary); adapterErr == nil {
-				_ = adapter.Delete(ctx, account, domain.ObjectRecord{ProviderAccountID: primary.ID, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size})
-			}
+		if err := s.Store.CommitProviderReservationForBlob(ctx, reservation.ID, stored.Size, intentID); err != nil {
+			s.releaseReservation(ctx, reservation.ID)
+			s.discardBlob(ctx, intentID)
 			return domain.ObjectRecord{}, fmt.Errorf("commit provider reservation: %w", err)
 		}
 		break
 	}
+	// From here on, a failure reclaims the new blob and leaves the previously
+	// committed object untouched. Discarding is a no-op if an ambiguous commit
+	// error hid a successful one.
+	indexed := false
+	defer func() {
+		if !indexed {
+			s.discardBlob(ctx, intentID)
+		}
+	}()
 	if stored.ChecksumSHA256 == "" {
 		stored.ChecksumSHA256 = input.ChecksumSHA256
 	}
@@ -315,6 +382,13 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	replicaStatus := "none"
 	if len(targets) > 0 {
 		replicaStatus = "pending"
+	}
+	created := time.Now().UTC()
+	// A short retention may elapse during a slow upload. Its deadline moves up
+	// to the creation time, so that it has simply expired: a deadline before the
+	// object it protects marks corruption and stays locked.
+	if !input.RetainUntil.IsZero() && input.RetainUntil.Before(created) {
+		input.RetainUntil = created
 	}
 	obj := domain.ObjectRecord{
 		Bucket:            input.Bucket,
@@ -325,56 +399,60 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 		Size:              stored.Size,
 		ContentType:       stored.ContentType,
 		ETag:              stored.ETag,
+		S3ETag:            clientETag,
 		ChecksumSHA256:    stored.ChecksumSHA256,
+		Headers:           input.Headers,
 		Metadata:          input.Metadata,
 		Tags:              input.Tags,
 		RetentionMode:     input.RetentionMode,
 		RetainUntil:       input.RetainUntil,
 		LegalHold:         input.LegalHold,
 		ReplicaStatus:     replicaStatus,
-		CreatedAt:         time.Now().UTC(),
-		UpdatedAt:         time.Now().UTC(),
+		Generation:        newGeneration(),
+		CreatedAt:         created,
+		UpdatedAt:         created,
 	}
 	if bucket.VersioningEnabled {
 		obj.VersionID = randomIdentifier("v-", 12)
 	}
-	if existingErr == nil && bucket.VersioningEnabled {
-		if existing.VersionID == "" {
-			existing.VersionID = "null"
+	for attempt := 1; ; attempt++ {
+		change := store.ObjectChange{Bucket: obj.Bucket, Key: obj.Key, Next: &obj, ReplicaTargets: targets, IntentID: intentID}
+		if !isNewObject {
+			current := existing
+			change.Current = &current
+			if bucket.VersioningEnabled {
+				preserved, add, refresh, err := s.preserveAsVersion(ctx, existing)
+				if err != nil {
+					return domain.ObjectRecord{}, err
+				}
+				change.RefreshVersion = refresh
+				if add {
+					change.AddVersions = append(change.AddVersions, preserved)
+				}
+			}
 		}
-		if err := s.Store.PutObjectVersion(ctx, existing); err != nil {
+		if bucket.VersioningEnabled {
+			change.AddVersions = append(change.AddVersions, obj)
+		}
+		err = s.applyObjectChange(ctx, change)
+		if err == nil {
+			indexed = true
+			break
+		}
+		if !errors.Is(err, store.ErrGenerationConflict) || attempt >= maxCommitAttempts {
+			return domain.ObjectRecord{}, fmt.Errorf("index object: %w", err)
+		}
+		// Another writer changed the key. Unconditional writes still win, but
+		// protection and preconditions apply to the new state.
+		if existing, isNewObject, err = s.loadWritableObject(ctx, bucket, input.Key); err != nil {
 			return domain.ObjectRecord{}, err
 		}
-	}
-	if err := s.Store.PutObject(ctx, obj); err != nil {
-		return domain.ObjectRecord{}, err
-	}
-	// Only an overwrite can have embeddings from a previous generation.
-	if !isNewObject {
-		if err := s.Store.DeleteObjectEmbeddings(ctx, obj.Bucket, obj.Key); err != nil {
-			return domain.ObjectRecord{}, fmt.Errorf("invalidate object embeddings: %w", err)
-		}
-	}
-	// A missing attributes row already hydrates to the same empty/default
-	// values. Persist one on first upload only when it carries real state.
-	if !isNewObject || hasPersistentObjectAttributes(obj) {
-		if err := s.Store.PutObjectAttributes(ctx, obj); err != nil {
+		if err := checkWriteCondition(input.Condition, existing, !isNewObject); err != nil {
 			return domain.ObjectRecord{}, err
 		}
-	}
-	if bucket.VersioningEnabled {
-		if err := s.Store.PutObjectVersion(ctx, obj); err != nil {
-			return domain.ObjectRecord{}, err
-		}
-	}
-	if existingErr == nil && !bucket.VersioningEnabled {
-		_ = s.cleanupOverwrittenObject(ctx, existing, obj)
-	}
-	if existingErr == nil {
-		s.deleteObjectReplicas(ctx, existing)
 	}
 	if len(targets) > 0 {
-		_ = s.enqueueObjectReplicas(ctx, obj, targets)
+		signalWorker(s.replicationWake)
 	}
 	s.dispatchObjectHook(ctx, domain.HookEventObjectCreated, obj)
 	if s.Config.WASMPlugins.Enabled && !input.SkipWASMPipelines {
@@ -385,26 +463,100 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	return obj, nil
 }
 
+// loadWritableObject returns the current object of a key and whether the key is
+// absent. Anything that prevents reading the object or its lock state aborts the
+// write: it could otherwise destroy a protected object.
+func (s *Service) loadWritableObject(ctx context.Context, bucket domain.Bucket, key string) (domain.ObjectRecord, bool, error) {
+	existing, err := s.Store.GetObject(ctx, bucket.Name, key)
+	if errors.Is(err, store.ErrNotFound) {
+		return domain.ObjectRecord{}, true, nil
+	}
+	if err != nil {
+		return domain.ObjectRecord{}, false, err
+	}
+	if err := s.Store.HydrateObjectAttributes(ctx, &existing); err != nil {
+		return existing, false, fmt.Errorf("load object lock state: %w", err)
+	}
+	if err := requireConsistentLockState(bucket); err != nil {
+		return existing, false, err
+	}
+	// A versioned overwrite keeps the protected version; any other overwrite
+	// would destroy it.
+	if !bucket.VersioningEnabled {
+		if err := validateObjectDeletion(existing, DeleteObjectOptions{}); err != nil {
+			return existing, false, err
+		}
+	}
+	return existing, false, nil
+}
+
+func (s *Service) releaseReservation(ctx context.Context, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), blobCleanupTimeout)
+	defer cancel()
+	if err := s.Store.ReleaseProviderReservation(ctx, id); err != nil {
+		s.recordWorkerFailure("quota", fmt.Errorf("release reservation %s: %w", id, err))
+	}
+}
+
 func (s *Service) GetObject(ctx context.Context, bucket, key string) (io.ReadCloser, domain.ObjectRecord, error) {
+	content, err := s.openCurrentObject(ctx, bucket, key, nil)
+	return content.Body, content.Object, err
+}
+
+func (s *Service) openCurrentObject(ctx context.Context, bucket, key string, selected RangeSelector) (ObjectContent, error) {
 	obj, account, err := s.Store.GetObjectWithProvider(ctx, bucket, key)
 	if err != nil {
-		return nil, obj, err
+		return ObjectContent{Object: obj}, err
 	}
+	for {
+		content, readErr := s.readCurrentObject(ctx, obj, account, selected)
+		if readErr == nil {
+			content.Object = asIndexed(content.Object, obj)
+			_ = s.Store.HydrateObjectAttributes(ctx, &content.Object)
+			return content, nil
+		}
+		// A concurrent change may have reclaimed the blob that was just looked
+		// up; read the new location once it differs.
+		latest, latestAccount, err := s.Store.GetObjectWithProvider(ctx, bucket, key)
+		if err != nil || sameLocation(latest, obj) {
+			return ObjectContent{Object: obj}, readErr
+		}
+		obj, account = latest, latestAccount
+		if ctx.Err() != nil {
+			return ObjectContent{Object: obj}, readErr
+		}
+	}
+}
+
+// readCurrentObject reads obj from its primary, falling back to the replicas of
+// the same generation.
+func (s *Service) readCurrentObject(ctx context.Context, obj domain.ObjectRecord, account domain.ProviderAccount, selected RangeSelector) (ObjectContent, error) {
 	account, adapter, primaryErr := s.providerForReplica(ctx, account)
 	if primaryErr == nil {
-		body, served, getErr := adapter.Get(ctx, account, obj)
+		content, getErr := readBlob(ctx, adapter, account, obj, obj, selected)
 		if getErr == nil {
-			_ = s.Store.HydrateObjectAttributes(ctx, &served)
-			return body, served, nil
+			return content, nil
 		}
 		primaryErr = getErr
 	}
-	body, served, fallbackErr := s.getObjectFromReplica(ctx, obj)
+	content, fallbackErr := s.getObjectFromReplica(ctx, obj, selected)
 	if fallbackErr == nil {
-		_ = s.Store.HydrateObjectAttributes(ctx, &served)
-		return body, served, nil
+		return content, nil
 	}
-	return nil, obj, fmt.Errorf("read primary and replicas: %w", errors.Join(primaryErr, fallbackErr))
+	return ObjectContent{Object: obj}, fmt.Errorf("read primary and replicas: %w", errors.Join(primaryErr, fallbackErr))
+}
+
+func sameLocation(a, b domain.ObjectRecord) bool {
+	return a.Generation == b.Generation && a.ProviderAccountID == b.ProviderAccountID && a.RemoteBucket == b.RemoteBucket && a.RemoteKey == b.RemoteKey
+}
+
+// usableReplica reports whether replica is a finished copy of the current
+// content of primary.
+func usableReplica(primary domain.ObjectRecord, replica domain.ObjectReplica) bool {
+	if replica.Status != replicaStatusSucceeded || replica.Generation != primary.Generation {
+		return false
+	}
+	return replica.ChecksumSHA256 == "" || primary.ChecksumSHA256 == "" || strings.EqualFold(replica.ChecksumSHA256, primary.ChecksumSHA256)
 }
 
 func (s *Service) HeadObject(ctx context.Context, bucket, key string) (domain.ObjectRecord, error) {
@@ -416,6 +568,7 @@ func (s *Service) HeadObject(ctx context.Context, bucket, key string) (domain.Ob
 	if primaryErr == nil {
 		head, headErr := adapter.Head(ctx, account, obj)
 		if headErr == nil {
+			head = asIndexed(head, obj)
 			_ = s.Store.HydrateObjectAttributes(ctx, &head)
 			return head, nil
 		}
@@ -423,20 +576,22 @@ func (s *Service) HeadObject(ctx context.Context, bucket, key string) (domain.Ob
 	}
 	head, fallbackErr := s.headObjectFromReplica(ctx, obj)
 	if fallbackErr == nil {
+		head = asIndexed(head, obj)
 		_ = s.Store.HydrateObjectAttributes(ctx, &head)
 		return head, nil
 	}
 	return obj, fmt.Errorf("head primary and replicas: %w", errors.Join(primaryErr, fallbackErr))
 }
 
-func (s *Service) getObjectFromReplica(ctx context.Context, primary domain.ObjectRecord) (io.ReadCloser, domain.ObjectRecord, error) {
+func (s *Service) getObjectFromReplica(ctx context.Context, primary domain.ObjectRecord, selected RangeSelector) (ObjectContent, error) {
+	failed := ObjectContent{Object: primary}
 	replicas, err := s.Store.ListObjectReplicas(ctx, primary.Bucket, primary.Key)
 	if err != nil {
-		return nil, primary, err
+		return failed, err
 	}
 	var failures []error
 	for _, replica := range replicas {
-		if replica.Status != replicaStatusSucceeded {
+		if !usableReplica(primary, replica) {
 			continue
 		}
 		account, err := s.Store.GetProvider(ctx, replica.ProviderAccountID)
@@ -454,16 +609,16 @@ func (s *Service) getObjectFromReplica(ctx context.Context, primary domain.Objec
 			continue
 		}
 		candidate := objectRecordForReplica(primary, replica)
-		body, served, err := adapter.Get(ctx, account, candidate)
+		content, err := readBlob(ctx, adapter, account, candidate, primary, selected)
 		if err == nil {
-			return body, served, nil
+			return content, nil
 		}
 		failures = append(failures, fmt.Errorf("replica %s: %w", replica.ProviderAccountID, err))
 	}
 	if len(failures) == 0 {
-		return nil, primary, errors.New("no completed replicas are available")
+		return failed, errors.New("no completed replicas are available")
 	}
-	return nil, primary, errors.Join(failures...)
+	return failed, errors.Join(failures...)
 }
 
 func (s *Service) headObjectFromReplica(ctx context.Context, primary domain.ObjectRecord) (domain.ObjectRecord, error) {
@@ -473,7 +628,7 @@ func (s *Service) headObjectFromReplica(ctx context.Context, primary domain.Obje
 	}
 	var failures []error
 	for _, replica := range replicas {
-		if replica.Status != replicaStatusSucceeded {
+		if !usableReplica(primary, replica) {
 			continue
 		}
 		account, err := s.Store.GetProvider(ctx, replica.ProviderAccountID)
@@ -503,6 +658,22 @@ func (s *Service) headObjectFromReplica(ctx context.Context, primary domain.Obje
 	return primary, errors.Join(failures...)
 }
 
+// asIndexed completes what a provider or replica reported with what the index
+// says about the object. Clients must see the same ETag, size, type, headers and
+// modification time from every read path.
+func asIndexed(served, index domain.ObjectRecord) domain.ObjectRecord {
+	served.S3ETag = index.ClientETag()
+	served.Headers = index.Headers
+	served.CreatedAt, served.UpdatedAt = index.CreatedAt, index.UpdatedAt
+	if index.ContentType != "" {
+		served.ContentType = index.ContentType
+	}
+	if index.Size >= 0 {
+		served.Size = index.Size
+	}
+	return served
+}
+
 func objectRecordForReplica(primary domain.ObjectRecord, replica domain.ObjectReplica) domain.ObjectRecord {
 	primary.ProviderAccountID = replica.ProviderAccountID
 	primary.RemoteBucket = replica.RemoteBucket
@@ -524,45 +695,16 @@ func (s *Service) DeleteObject(ctx context.Context, bucket, key string) error {
 	return err
 }
 
-func (s *Service) deleteObjectReplicas(ctx context.Context, obj domain.ObjectRecord) {
-	replicas, err := s.Store.ListObjectReplicas(ctx, obj.Bucket, obj.Key)
-	if err != nil {
-		return
-	}
-	if len(replicas) == 0 {
-		return
-	}
-	for _, replica := range replicas {
-		account, err := s.Store.GetProvider(ctx, replica.ProviderAccountID)
-		if err != nil {
-			continue
-		}
-		account, adapter, err := s.providerForReplica(ctx, account)
-		if err != nil {
-			continue
-		}
-		replicaObj := domain.ObjectRecord{
-			Bucket:            replica.Bucket,
-			Key:               replica.Key,
-			ProviderAccountID: replica.ProviderAccountID,
-			RemoteBucket:      replica.RemoteBucket,
-			RemoteKey:         replica.RemoteKey,
-			Size:              replica.Size,
-			ETag:              replica.ETag,
-		}
-		if err := adapter.Delete(ctx, account, replicaObj); err == nil {
-			_ = s.Store.AddProviderUsage(ctx, replica.ProviderAccountID, -replica.Size)
-		}
-	}
-	_ = s.Store.DeleteObjectReplicas(ctx, obj.Bucket, obj.Key)
-}
-
 func (s *Service) ListObjects(ctx context.Context, bucket, prefix string, limit int) ([]domain.ObjectRecord, error) {
 	return s.ListObjectsAfter(ctx, bucket, prefix, "", limit)
 }
 
+// ListObjectsAfter lists an existing bucket. Reads never create buckets.
 func (s *Service) ListObjectsAfter(ctx context.Context, bucket, prefix, startAfter string, limit int) ([]domain.ObjectRecord, error) {
-	if _, err := s.ensureBucket(ctx, bucket); err != nil {
+	if _, err := s.Store.GetBucket(ctx, bucket); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %s", ErrNoSuchBucket, bucket)
+		}
 		return nil, err
 	}
 	return s.Store.ListObjectsAfter(ctx, bucket, prefix, startAfter, limit)
@@ -659,8 +801,11 @@ func (s *Service) ensureBucket(ctx context.Context, name string) (domain.Bucket,
 		return bucket, nil
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		bucket = domain.Bucket{Name: name}
-		return bucket, s.Store.UpsertBucket(ctx, bucket)
+		// Insert-if-absent: a concurrent creation must keep its settings.
+		if _, err := s.Store.CreateBucket(ctx, domain.Bucket{Name: name}); err != nil {
+			return domain.Bucket{}, err
+		}
+		return s.Store.GetBucket(ctx, name)
 	}
 	return domain.Bucket{}, err
 }
@@ -669,7 +814,11 @@ type uploadSpool struct {
 	file           *os.File
 	size           int64
 	checksumSHA256 string
+	md5            []byte
 }
+
+// quotedHex is the form of an S3 ETag made from a digest.
+func quotedHex(digest []byte) string { return `"` + hex.EncodeToString(digest) + `"` }
 
 func (spool *uploadSpool) rewind() error {
 	if _, err := spool.file.Seek(0, io.SeekStart); err != nil {
@@ -679,6 +828,10 @@ func (spool *uploadSpool) rewind() error {
 }
 
 func (s *Service) spoolUpload(body io.Reader) (*uploadSpool, func(), error) {
+	return s.spoolBody(body, s.Config.Server.MaxUploadBytes)
+}
+
+func (s *Service) spoolBody(body io.Reader, limit int64) (*uploadSpool, func(), error) {
 	file, err := os.CreateTemp(s.Config.Server.DataDir, "bucketmux-upload-*.tmp")
 	if err != nil {
 		return nil, nil, fmt.Errorf("create upload spool: %w", err)
@@ -688,26 +841,22 @@ func (s *Service) spoolUpload(body io.Reader) (*uploadSpool, func(), error) {
 		_ = file.Close()
 		_ = os.Remove(name)
 	}
-	hash := sha256.New()
-	written, err := io.Copy(file, io.TeeReader(io.LimitReader(body, s.Config.Server.MaxUploadBytes+1), hash))
+	hash, md5Hash := sha256.New(), md5.New()
+	written, err := io.Copy(file, io.TeeReader(io.LimitReader(body, limit+1), io.MultiWriter(hash, md5Hash)))
 	if err != nil {
 		cleanup()
 		return nil, nil, fmt.Errorf("spool upload: %w", err)
 	}
-	if written > s.Config.Server.MaxUploadBytes {
+	if written > limit {
 		cleanup()
-		return nil, nil, fmt.Errorf("%w: maximum is %d bytes", ErrUploadTooLarge, s.Config.Server.MaxUploadBytes)
+		return nil, nil, fmt.Errorf("%w: maximum is %d bytes", ErrUploadTooLarge, limit)
 	}
-	spool := &uploadSpool{file: file, size: written, checksumSHA256: hex.EncodeToString(hash.Sum(nil))}
+	spool := &uploadSpool{file: file, size: written, checksumSHA256: hex.EncodeToString(hash.Sum(nil)), md5: md5Hash.Sum(nil)}
 	if err := spool.rewind(); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
 	return spool, cleanup, nil
-}
-
-func hasPersistentObjectAttributes(object domain.ObjectRecord) bool {
-	return len(object.Metadata) > 0 || len(object.Tags) > 0 || object.VersionID != "" || object.RetentionMode != "" || !object.RetainUntil.IsZero() || object.LegalHold
 }
 
 func replicaTargets(bucket domain.Bucket, primaryProviderID string) []string {

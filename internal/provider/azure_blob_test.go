@@ -32,8 +32,8 @@ func TestAzureBlobPutUsesSharedKeyAndChecksumMetadata(t *testing.T) {
 		if request.Header.Get("x-ms-blob-type") != "BlockBlob" || request.Header.Get("x-ms-version") != azureStorageVersion {
 			t.Fatalf("headers=%v", request.Header)
 		}
-		if request.Header.Get("x-ms-meta-bucketmux-sha256") != "known-checksum" {
-			t.Fatalf("checksum metadata=%q", request.Header.Get("x-ms-meta-bucketmux-sha256"))
+		if request.Header.Get("x-ms-meta-bucketmux_sha256") != "known-checksum" {
+			t.Fatalf("checksum metadata=%q", request.Header.Get("x-ms-meta-bucketmux_sha256"))
 		}
 		response := &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: request}
 		response.Header.Set("ETag", `"azure-etag"`)

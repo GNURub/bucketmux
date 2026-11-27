@@ -138,7 +138,7 @@ func (s *Service) dispatchObjectHook(ctx context.Context, event string, obj doma
 		RemoteKey:         obj.RemoteKey,
 		Size:              obj.Size,
 		ContentType:       obj.ContentType,
-		ETag:              obj.ETag,
+		ETag:              obj.ClientETag(),
 		ChecksumSHA256:    obj.ChecksumSHA256,
 		ObjectUpdatedAt:   obj.UpdatedAt,
 		ReplicaStatus:     obj.ReplicaStatus,
@@ -216,7 +216,7 @@ func s3NotificationPayload(notification domain.BucketNotification, event string,
 			"s3SchemaVersion": "1.0",
 			"configurationId": notification.ID,
 			"bucket":          map[string]any{"name": object.Bucket, "arn": "arn:aws:s3:::" + object.Bucket},
-			"object":          map[string]any{"key": url.QueryEscape(object.Key), "size": object.Size, "eTag": strings.Trim(object.ETag, `"`), "sequencer": strings.ToUpper(randomIdentifier("", 8))},
+			"object":          map[string]any{"key": url.QueryEscape(object.Key), "size": object.Size, "eTag": strings.Trim(object.ClientETag(), `"`), "sequencer": strings.ToUpper(randomIdentifier("", 8))},
 		},
 	}}}
 }

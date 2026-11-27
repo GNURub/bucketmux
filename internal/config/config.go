@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gnurub/bucketmux/internal/domain"
 	"gopkg.in/yaml.v3"
 )
 
@@ -279,8 +280,8 @@ func (c Config) Validate() error {
 		if bucket.TrashRetentionDays != nil && *bucket.TrashRetentionDays < 0 {
 			return fmt.Errorf("bucket %q trash_retention_days cannot be negative", bucket.Name)
 		}
-		if bucket.DefaultRetentionDays != nil && *bucket.DefaultRetentionDays < 0 {
-			return fmt.Errorf("bucket %q default_retention_days cannot be negative", bucket.Name)
+		if days := bucket.DefaultRetentionDays; days != nil && (*days < 0 || *days > domain.MaxRetentionDays) {
+			return fmt.Errorf("bucket %q default_retention_days must be between 0 and %d", bucket.Name, domain.MaxRetentionDays)
 		}
 		if bucket.DefaultRetentionMode != nil && *bucket.DefaultRetentionMode != "" && !strings.EqualFold(*bucket.DefaultRetentionMode, "governance") && !strings.EqualFold(*bucket.DefaultRetentionMode, "compliance") {
 			return fmt.Errorf("bucket %q default_retention_mode must be governance or compliance", bucket.Name)

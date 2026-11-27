@@ -6,8 +6,11 @@ const (
 	AuditActionObjectDeleted   = "object.deleted"
 	AuditActionProviderDeleted = "provider.deleted"
 	AuditActionHookDeleted     = "hook.deleted"
-	AuditActionMigrationMove   = "migration.move"
-	AuditActionWASMOperation   = "wasm.operation"
+	AuditActionBucketDeleted   = "bucket.deleted"
+	// AuditActionProviderCleanupsAbandoned records blobs left for the operator.
+	AuditActionProviderCleanupsAbandoned = "provider.cleanups_abandoned"
+	AuditActionMigrationMove             = "migration.move"
+	AuditActionWASMOperation             = "wasm.operation"
 )
 
 type AuditEvent struct {

@@ -4,14 +4,14 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/gnurub/bucketmux/internal/app"
 	"github.com/gnurub/bucketmux/internal/domain"
-	"github.com/gnurub/bucketmux/internal/store"
 )
 
 func objectMetadataFromHeaders(header http.Header) map[string]string {
@@ -40,62 +40,29 @@ func parseTaggingHeader(raw string) map[string]string {
 	return tags
 }
 
-func evaluateObjectConditions(r *http.Request, object domain.ObjectRecord) (int, bool) {
-	etag := strings.TrimSpace(object.ETag)
-	if match := strings.TrimSpace(r.Header.Get("If-Match")); match != "" && match != "*" && !etagListContains(match, etag) {
-		return http.StatusPreconditionFailed, true
+func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, targetBucket, targetKey string, principal Principal) {
+	if hasHeader(r, "X-Amz-Copy-Source-Range") {
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "x-amz-copy-source-range is only valid for UploadPartCopy")
+		return
 	}
-	if noneMatch := strings.TrimSpace(r.Header.Get("If-None-Match")); noneMatch != "" && (noneMatch == "*" || etagListContains(noneMatch, etag)) {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			return http.StatusNotModified, true
-		}
-		return http.StatusPreconditionFailed, true
-	}
-	if modifiedSince, err := http.ParseTime(r.Header.Get("If-Modified-Since")); err == nil && !object.UpdatedAt.IsZero() && !object.UpdatedAt.After(modifiedSince) {
-		return http.StatusNotModified, true
-	}
-	if unmodifiedSince, err := http.ParseTime(r.Header.Get("If-Unmodified-Since")); err == nil && !object.UpdatedAt.IsZero() && object.UpdatedAt.After(unmodifiedSince) {
-		return http.StatusPreconditionFailed, true
-	}
-	return 0, false
-}
-
-func etagListContains(list, etag string) bool {
-	for _, candidate := range strings.Split(list, ",") {
-		if strings.TrimSpace(candidate) == etag {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, targetBucket, targetKey string) {
-	source := strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source"))
-	decoded, err := url.PathUnescape(strings.TrimPrefix(source, "/"))
+	condition, err := parseWriteCondition(r)
 	if err != nil {
-		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "x-amz-copy-source is invalid")
+		writeS3Error(w, http.StatusNotImplemented, "NotImplemented", err.Error())
 		return
 	}
-	sourceBucket, sourceKey, ok := splitS3Path("/" + decoded)
-	if !ok || sourceKey == "" {
-		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "x-amz-copy-source must identify an object")
+	lock, ok := objectLockFromHeaders(w, r, principal, targetBucket, targetKey)
+	if !ok {
 		return
 	}
-	principal, authenticated := h.auth.Authenticate(r)
-	if !authenticated || !principal.Allows("s3:GetObject", sourceBucket, sourceKey) {
-		writeS3Error(w, http.StatusForbidden, "AccessDenied", "credential cannot read the copy source")
-		return
-	}
-	body, sourceObject, err := h.svc.GetObject(r.Context(), sourceBucket, sourceKey)
-	if err != nil {
-		h.writeObjectError(w, err)
+	body, sourceObject, ok := h.openCopySource(w, r, principal)
+	if !ok {
 		return
 	}
 	defer func() { _ = body.Close() }()
-	metadata := sourceObject.Metadata
+	metadata, headers := sourceObject.Metadata, sourceObject.Headers
 	contentType := sourceObject.ContentType
 	if strings.EqualFold(r.Header.Get("X-Amz-Metadata-Directive"), "REPLACE") {
-		metadata = objectMetadataFromHeaders(r.Header)
+		metadata, headers = objectMetadataFromHeaders(r.Header), requestStoredHeaders(r.Header)
 		if replacement := r.Header.Get("Content-Type"); replacement != "" {
 			contentType = replacement
 		}
@@ -104,13 +71,13 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, targetBucke
 	if strings.EqualFold(r.Header.Get("X-Amz-Tagging-Directive"), "REPLACE") {
 		tags = parseTaggingHeader(r.Header.Get("X-Amz-Tagging"))
 	}
-	object, err := h.svc.PutObject(r.Context(), domain.PutObjectInput{Bucket: targetBucket, Key: targetKey, Size: sourceObject.Size, ContentType: contentType, Metadata: metadata, Tags: tags}, body)
+	object, err := h.svc.PutObject(r.Context(), domain.PutObjectInput{Bucket: targetBucket, Key: targetKey, Size: sourceObject.Size, ContentType: contentType, Headers: headers, Metadata: metadata, Tags: tags, RetentionMode: lock.mode, RetainUntil: lock.retainUntil, LegalHold: lock.legalHold, Condition: condition}, body)
 	if err != nil {
 		h.writeObjectError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml")
-	_ = xml.NewEncoder(w).Encode(copyObjectResult{LastModified: object.UpdatedAt.UTC().Format(time.RFC3339), ETag: object.ETag})
+	_ = xml.NewEncoder(w).Encode(copyObjectResult{LastModified: s3Time(object.LastModified()), ETag: object.ClientETag()})
 }
 
 type copyObjectResult struct {
@@ -120,60 +87,114 @@ type copyObjectResult struct {
 }
 
 type deleteObjectsRequest struct {
+	XMLName xml.Name           `xml:"Delete"`
 	Objects []objectIdentifier `xml:"Object"`
 	Quiet   bool               `xml:"Quiet"`
 }
 
 type objectIdentifier struct {
-	Key       string `xml:"Key"`
-	VersionID string `xml:"VersionId,omitempty"`
+	Key string `xml:"Key"`
+	// VersionID is a pointer so that an empty element is never mistaken for a
+	// request to delete the current object.
+	VersionID *string `xml:"VersionId"`
+	// Per-key delete conditions are not supported.
+	ETag             *string `xml:"ETag"`
+	LastModifiedTime *string `xml:"LastModifiedTime"`
+	Size             *string `xml:"Size"`
+}
+
+type deletedObject struct {
+	Key                   string `xml:"Key"`
+	VersionID             string `xml:"VersionId,omitempty"`
+	DeleteMarker          bool   `xml:"DeleteMarker,omitempty"`
+	DeleteMarkerVersionID string `xml:"DeleteMarkerVersionId,omitempty"`
 }
 
 type deleteObjectsResult struct {
-	XMLName xml.Name           `xml:"DeleteResult"`
-	Xmlns   string             `xml:"xmlns,attr"`
-	Deleted []objectIdentifier `xml:"Deleted,omitempty"`
-	Errors  []deleteError      `xml:"Error,omitempty"`
+	XMLName xml.Name        `xml:"DeleteResult"`
+	Xmlns   string          `xml:"xmlns,attr"`
+	Deleted []deletedObject `xml:"Deleted,omitempty"`
+	Errors  []deleteError   `xml:"Error,omitempty"`
 }
 
 type deleteError struct {
-	Key     string `xml:"Key"`
-	Code    string `xml:"Code"`
-	Message string `xml:"Message"`
+	Key       string `xml:"Key"`
+	VersionID string `xml:"VersionId,omitempty"`
+	Code      string `xml:"Code"`
+	Message   string `xml:"Message"`
 }
 
-func (h *Handler) deleteObjects(w http.ResponseWriter, r *http.Request, bucket string) {
+func (h *Handler) deleteObjects(w http.ResponseWriter, r *http.Request, bucket string, principal Principal) {
 	var request deleteObjectsRequest
 	if err := xml.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&request); err != nil {
 		writeS3Error(w, http.StatusBadRequest, "MalformedXML", err.Error())
 		return
 	}
-	if len(request.Objects) > 1000 {
-		writeS3Error(w, http.StatusBadRequest, "MalformedXML", "DeleteObjects accepts at most 1000 keys")
+	if len(request.Objects) == 0 || len(request.Objects) > 1000 {
+		writeS3Error(w, http.StatusBadRequest, "MalformedXML", "DeleteObjects accepts between 1 and 1000 keys")
+		return
+	}
+	if _, err := h.svc.Store.GetBucket(r.Context(), bucket); err != nil {
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	result := deleteObjectsResult{Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/"}
-	principal, _ := h.auth.Authenticate(r)
 	for _, identifier := range request.Objects {
-		if identifier.Key == "" {
-			result.Errors = append(result.Errors, deleteError{Code: "InvalidArgument", Message: "object key is required"})
-			continue
-		}
-		if !principal.Allows("s3:DeleteObject", bucket, identifier.Key) {
-			result.Errors = append(result.Errors, deleteError{Key: identifier.Key, Code: "AccessDenied", Message: "credential cannot delete this object"})
-			continue
-		}
-		err := h.svc.DeleteObject(r.Context(), bucket, identifier.Key)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			result.Errors = append(result.Errors, deleteError{Key: identifier.Key, Code: "InternalError", Message: err.Error()})
+		deleted, failure := h.deleteListedObject(r, bucket, identifier, principal)
+		if failure != nil {
+			result.Errors = append(result.Errors, *failure)
 			continue
 		}
 		if !request.Quiet {
-			result.Deleted = append(result.Deleted, identifier)
+			result.Deleted = append(result.Deleted, deleted)
 		}
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	_ = xml.NewEncoder(w).Encode(result)
+}
+
+// deleteListedObject applies the same authorization and lock rules as a single
+// DeleteObject request, including for a specific version.
+func (h *Handler) deleteListedObject(r *http.Request, bucket string, identifier objectIdentifier, principal Principal) (deletedObject, *deleteError) {
+	deleted := deletedObject{Key: identifier.Key}
+	if identifier.VersionID != nil {
+		deleted.VersionID = *identifier.VersionID
+	}
+	fail := func(code, message string) (deletedObject, *deleteError) {
+		return deletedObject{}, &deleteError{Key: identifier.Key, VersionID: deleted.VersionID, Code: code, Message: message}
+	}
+	if identifier.Key == "" {
+		return fail("InvalidArgument", "object key is required")
+	}
+	if identifier.VersionID != nil && *identifier.VersionID == "" {
+		return fail("InvalidArgument", "VersionId must not be empty")
+	}
+	if identifier.ETag != nil || identifier.LastModifiedTime != nil || identifier.Size != nil {
+		return fail("NotImplemented", "conditional deletes are not supported")
+	}
+	if !principal.Allows("s3:DeleteObject", bucket, identifier.Key) {
+		return fail("AccessDenied", "credential cannot delete this object")
+	}
+	bypass, allowed := bypassGovernance(r, principal, bucket, identifier.Key)
+	if !allowed {
+		return fail("AccessDenied", "credential cannot bypass governance retention")
+	}
+	outcome, err := h.svc.DeleteObjectWithOptions(r.Context(), bucket, identifier.Key, app.DeleteObjectOptions{VersionID: deleted.VersionID, BypassGovernance: bypass})
+	if keyAbsent(err) {
+		return deleted, nil
+	}
+	if err != nil {
+		_, code, message := s3ErrorFor(err)
+		if code == "InternalError" {
+			log.Printf("delete %s/%s failed: %v", bucket, identifier.Key, err)
+		}
+		return fail(code, message)
+	}
+	if outcome.DeleteMarker {
+		deleted.DeleteMarker = true
+		deleted.DeleteMarkerVersionID = outcome.VersionID
+	}
+	return deleted, nil
 }
 
 type tagging struct {
@@ -246,37 +267,35 @@ type postObjectResult struct {
 	ETag     string   `xml:"ETag"`
 }
 
-func (h *Handler) postObject(w http.ResponseWriter, r *http.Request, bucket string) {
-	limit := h.svc.Config.Server.MaxUploadBytes + (2 << 20)
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeS3Error(w, http.StatusBadRequest, "MalformedPOSTRequest", err.Error())
-		return
-	}
-	if r.MultipartForm != nil {
-		defer func() { _ = r.MultipartForm.RemoveAll() }()
-	}
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "file form field is required")
-		return
-	}
-	defer func() { _ = file.Close() }()
-	fields := map[string]string{"bucket": bucket}
-	for name, values := range r.MultipartForm.Value {
-		if len(values) > 0 {
-			fields[strings.ToLower(name)] = values[0]
+// postHeaders returns the standard headers among the form fields, whose names
+// are lower case.
+func postHeaders(fields map[string]string) map[string]string {
+	return storedHeaders(func(name string) []string {
+		if value, ok := fields[strings.ToLower(name)]; ok {
+			return []string{value}
 		}
+		return nil
+	})
+}
+
+// postFormFields indexes POST object form fields by their case-insensitive
+// name. Repeated names are rejected because it would be ambiguous which value
+// the policy validated.
+func postFormFields(form map[string][]string) (map[string]string, error) {
+	fields := make(map[string]string, len(form))
+	for name, values := range form {
+		lower := strings.ToLower(name)
+		if _, repeated := fields[lower]; repeated || len(values) != 1 {
+			return nil, fmt.Errorf("form field %q must be provided exactly once", lower)
+		}
+		fields[lower] = values[0]
 	}
-	key := strings.ReplaceAll(fields["key"], "${filename}", header.Filename)
-	key = strings.TrimLeft(key, "/")
-	if key == "" {
-		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "key form field is required")
-		return
-	}
-	fields["key"] = key
-	if _, err := h.auth.AuthorizePostPolicy(r.Context(), fields, header.Size); err != nil {
-		writeS3Error(w, http.StatusForbidden, "AccessDenied", err.Error())
+	return fields, nil
+}
+
+func (h *Handler) postObject(w http.ResponseWriter, r *http.Request, bucket string) {
+	fields, file, sizes, ok := h.authorizePostForm(w, r, bucket)
+	if !ok {
 		return
 	}
 	metadata := map[string]string{}
@@ -285,15 +304,30 @@ func (h *Handler) postObject(w http.ResponseWriter, r *http.Request, bucket stri
 			metadata[strings.TrimPrefix(name, "x-amz-meta-")] = value
 		}
 	}
+	// The file part's own Content-Type is not covered by the POST policy, so it
+	// is never trusted (AWS ignores it too). The form field is only present
+	// here when a policy condition covers it.
+	key := fields["key"]
 	contentType := fields["content-type"]
 	if contentType == "" {
-		contentType = header.Header.Get("Content-Type")
+		contentType = "application/octet-stream"
 	}
-	object, err := h.svc.PutObject(r.Context(), domain.PutObjectInput{Bucket: bucket, Key: key, Size: header.Size, ContentType: contentType, Metadata: metadata, Tags: parseTaggingHeader(fields["x-amz-tagging"])}, file)
-	if err != nil {
+	payload := &payloadReader{source: &postFileReader{source: file, sizes: sizes}}
+	if err := addFieldChecksums(&payload.checks, fields); err != nil {
 		h.writeObjectError(w, err)
 		return
 	}
+	object, err := h.svc.PutObject(r.Context(), domain.PutObjectInput{Bucket: bucket, Key: key, ContentType: contentType, Headers: postHeaders(fields), Metadata: metadata, Tags: parseTaggingHeader(fields["x-amz-tagging"])}, payload)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeS3Error(w, http.StatusRequestEntityTooLarge, "EntityTooLarge", "object exceeds the configured upload limit")
+			return
+		}
+		h.writeObjectError(w, err)
+		return
+	}
+	payload.echoChecksum(w.Header())
 	status := http.StatusNoContent
 	if parsed, err := strconv.Atoi(fields["success_action_status"]); err == nil && (parsed == http.StatusOK || parsed == http.StatusCreated || parsed == http.StatusNoContent) {
 		status = parsed
@@ -301,9 +335,9 @@ func (h *Handler) postObject(w http.ResponseWriter, r *http.Request, bucket stri
 	if status == http.StatusCreated {
 		w.Header().Set("Content-Type", "application/xml")
 		w.WriteHeader(status)
-		_ = xml.NewEncoder(w).Encode(postObjectResult{Location: "/" + bucket + "/" + key, Bucket: bucket, Key: key, ETag: object.ETag})
+		_ = xml.NewEncoder(w).Encode(postObjectResult{Location: "/" + bucket + "/" + key, Bucket: bucket, Key: key, ETag: object.ClientETag()})
 		return
 	}
-	w.Header().Set("ETag", object.ETag)
+	w.Header().Set("ETag", object.ClientETag())
 	w.WriteHeader(status)
 }

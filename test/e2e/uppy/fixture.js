@@ -7,7 +7,8 @@ const accessKey = params.get('accessKey')
 const secretKey = params.get('secretKey')
 const bucket = params.get('bucket') || 'images'
 const providerId = params.get('providerId') || 'ministack-uppy-e2e'
-const certifiedUppyVersion = '6.0.0'
+const certifiedUppyCoreVersion = '6.3.2'
+const certifiedUppyAwsS3Version = '6.3.1'
 const status = document.querySelector('#status')
 const details = document.querySelector('#details')
 
@@ -80,8 +81,8 @@ function equalBytes(actual, expected, label) {
 
 async function run() {
   assert(gateway && accessKey && secretKey, 'gateway and credentials are required')
-  assert(Uppy.VERSION === certifiedUppyVersion, `@uppy/core version ${Uppy.VERSION} is not certified`)
-  assert(AwsS3.VERSION === certifiedUppyVersion, `@uppy/aws-s3 version ${AwsS3.VERSION} is not certified`)
+  assert(Uppy.VERSION === certifiedUppyCoreVersion, `@uppy/core version ${Uppy.VERSION} is not certified`)
+  assert(AwsS3.VERSION === certifiedUppyAwsS3Version,`@uppy/aws-s3 version ${AwsS3.VERSION} is not certified`)
   const prefix = `uppy-v6/${crypto.randomUUID()}`
 
   const direct = new TextEncoder().encode('BucketMux direct upload through Uppy 6')

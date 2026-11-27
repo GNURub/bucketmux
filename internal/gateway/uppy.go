@@ -2,13 +2,17 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gnurub/bucketmux/internal/app"
+	"github.com/gnurub/bucketmux/internal/domain"
 )
 
 type UppyHandler struct {
@@ -21,14 +25,24 @@ func NewUppyHandler(svc *app.Service) *UppyHandler {
 }
 
 func (h *UppyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	setS3CORSHeaders(w)
+	setS3CORSHeaders(w, r)
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if !h.auth.Authorize(r) {
+	principal, authenticated := h.auth.Authenticate(r)
+	if !authenticated {
 		writeJSONError(w, http.StatusForbidden, "invalid or missing BucketMux credentials")
+		return
+	}
+	_, err := preparePayload(r, principal, payloadOptions{})
+	if err == nil {
+		err = bufferPayload(r)
+	}
+	if err != nil {
+		status, code, message := s3ErrorFor(err)
+		writeJSONError(w, status, code+": "+message)
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/uppy/s3")
@@ -171,9 +185,9 @@ func (h *UppyHandler) createMultipart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bucket := defaultString(req.Bucket, "images")
-	key := strings.Trim(strings.TrimSpace(req.Key), "/")
+	key := uppyObjectKey(req.Key)
 	if key == "" {
-		key = strings.Trim(strings.TrimSpace(req.Filename), "/")
+		key = uppyObjectKey(req.Filename)
 	}
 	if key == "" {
 		writeJSONError(w, http.StatusBadRequest, "key or filename is required")
@@ -181,7 +195,7 @@ func (h *UppyHandler) createMultipart(w http.ResponseWriter, r *http.Request) {
 	}
 	upload, err := h.svc.CreateMultipartUpload(r.Context(), bucket, key, req.ContentType)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeUppyMultipartError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"uploadId": upload.UploadID, "key": upload.Key, "bucket": upload.Bucket})
@@ -196,13 +210,14 @@ func (h *UppyHandler) signMultipartPart(w http.ResponseWriter, r *http.Request) 
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.UploadID == "" || req.Key == "" || req.PartNumber <= 0 {
+	key := uppyObjectKey(req.Key)
+	if req.UploadID == "" || key == "" || req.PartNumber <= 0 {
 		writeJSONError(w, http.StatusBadRequest, "uploadId, key and partNumber are required")
 		return
 	}
 	bucket := defaultString(req.Bucket, "images")
 	query := url.Values{"uploadId": {req.UploadID}, "partNumber": {strconv.Itoa(req.PartNumber)}}
-	presignedURL, ok := h.presignForRequest(r, http.MethodPut, bucket, req.Key, query, expiresDuration(req.ExpiresIn))
+	presignedURL, ok := h.presignForRequest(r, http.MethodPut, bucket, key, query, expiresDuration(req.ExpiresIn))
 	if !ok {
 		writeJSONError(w, http.StatusInternalServerError, "could not presign part URL")
 		return
@@ -215,17 +230,15 @@ func (h *UppyHandler) listMultipartParts(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	uploadID := r.URL.Query().Get("uploadId")
-	if uploadID == "" && r.Method == http.MethodPost {
-		var req uppyMultipartPartRequest
+	req := uppyMultipartRef(r.URL.Query())
+	if req.UploadID == "" && r.Method == http.MethodPost {
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		uploadID = req.UploadID
 	}
-	parts, err := h.svc.ListMultipartParts(r.Context(), uploadID)
+	parts, err := h.svc.ListMultipartParts(r.Context(), defaultString(req.Bucket, "images"), uppyObjectKey(req.Key), req.UploadID)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeUppyMultipartError(w, err)
 		return
 	}
 	out := make([]map[string]any, 0, len(parts))
@@ -244,13 +257,13 @@ func (h *UppyHandler) completeMultipart(w http.ResponseWriter, r *http.Request) 
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	requested := make([]int, 0, len(req.Parts))
+	requested := make([]app.CompletedPart, 0, len(req.Parts))
 	for _, part := range req.Parts {
-		requested = append(requested, part.PartNumber)
+		requested = append(requested, app.CompletedPart{PartNumber: part.PartNumber, ETag: part.ETag})
 	}
-	obj, err := h.svc.CompleteMultipartUpload(r.Context(), req.UploadID, requested)
+	obj, err := h.svc.CompleteMultipartUpload(r.Context(), defaultString(req.Bucket, "images"), uppyObjectKey(req.Key), req.UploadID, requested, domain.WriteCondition{}, app.CompletionChecks{})
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeUppyMultipartError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"location": "/" + obj.Bucket + "/" + obj.Key, "bucket": obj.Bucket, "key": obj.Key})
@@ -267,13 +280,42 @@ func (h *UppyHandler) abortMultipart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		req.UploadID = r.URL.Query().Get("uploadId")
+		req = uppyMultipartRef(r.URL.Query())
 	}
-	if err := h.svc.AbortMultipartUpload(r.Context(), req.UploadID); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if err := h.svc.AbortMultipartUpload(r.Context(), defaultString(req.Bucket, "images"), uppyObjectKey(req.Key), req.UploadID); err != nil {
+		writeUppyMultipartError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// uppyMultipartRef reads the upload reference of a body-less helper request.
+func uppyMultipartRef(query url.Values) uppyMultipartPartRequest {
+	return uppyMultipartPartRequest{Bucket: query.Get("bucket"), Key: query.Get("key"), UploadID: query.Get("uploadId")}
+}
+
+// uppyObjectKey applies the key normalization of the multipart helpers. It is
+// idempotent so that a client may send either its original key or the one
+// returned on create.
+func uppyObjectKey(key string) string {
+	return strings.TrimFunc(key, func(char rune) bool { return char == '/' || unicode.IsSpace(char) })
+}
+
+func writeUppyMultipartError(w http.ResponseWriter, err error) {
+	status, message := http.StatusBadRequest, err.Error()
+	if code, _, _ := s3ErrorFor(err); code == http.StatusInternalServerError {
+		log.Printf("uppy request failed: %v", err)
+		status, message = code, internalErrorMessage
+	}
+	switch {
+	case errors.Is(err, app.ErrNoSuchUpload):
+		status = http.StatusNotFound
+	case errors.Is(err, app.ErrObjectLocked):
+		status = http.StatusForbidden
+	case errors.Is(err, app.ErrInvalidBucketState):
+		status = http.StatusConflict
+	}
+	writeJSONError(w, status, message)
 }
 
 func (h *UppyHandler) presignForRequest(r *http.Request, method, bucket, key string, query url.Values, expires time.Duration) (string, bool) {

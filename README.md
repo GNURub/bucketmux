@@ -76,10 +76,21 @@ Supported provider types:
 | `local` | Store objects on disk inside or mounted into the Docker container. |
 | `s3-compatible` | AWS S3, Cloudflare R2, MinIO, SeaweedFS, Backblaze B2, GCS XML/HMAC, IDrive e2, OCI, DigitalOcean Spaces, Hetzner, Scaleway, OVHcloud, Akamai and similar services. |
 | `azure-blob` | Microsoft Azure Blob Storage through native Shared Key authentication. |
-| `cloudinary` | Media storage through Cloudinary's API adapter. |
+| `cloudinary` | Raw-asset storage through Cloudinary's API, for objects up to 100 MB. |
 | `vercel-blob` | Vercel Blob storage through the Vercel Blob API adapter. |
 
 Multiple accounts of the same provider type are supported.
+
+How far each adapter has been verified. **No adapter has been tested against a
+real cloud account**, Cloudflare R2 and AWS S3 included.
+
+| Provider kind | Verified against |
+| --- | --- |
+| `local` | The real filesystem. |
+| `s3-compatible` | AWS SigV4 documentation examples; SeaweedFS (checks signatures) and MiniStack (does not) for single, empty, multipart and range requests; R2 limits come from its documentation and a strict fake. |
+| `azure-blob` | Azurite (checks Shared Key signatures): single, empty, block, range, listing and snapshot deletes. |
+| `cloudinary` | Simulated API only. Signing follows the official Node SDK 2.11.0. |
+| `vercel-blob` | Simulated API only. The protocol follows `@vercel/blob` 2.9.0, which is not a published HTTP contract. |
 
 ### Routing and capacity-aware placement
 
@@ -90,7 +101,7 @@ On upload, BucketMux:
 3. chooses the lowest priority value,
 4. breaks ties by available free capacity,
 5. atomically reserves capacity in Turso or Postgres,
-6. retries the complete body on another account when the provider reports exhausted quota, throttling, invalid credentials or an outage,
+6. retries the complete body on another account when the provider reports exhausted quota, throttling, invalid credentials or an outage. Writes then avoid the failed account for the provider's `Retry-After`, or for one minute (throttling), five minutes (refused credentials or permission) or 30 seconds (outage). An exhausted quota lasts until usage is reconciled, and a failed provider health test until a later one succeeds,
 7. commits measured usage and stores the object location in the index.
 
 Reads are transparent because BucketMux knows where every object landed.
@@ -420,13 +431,13 @@ providers:
       path: "/data/local-provider"
 ```
 
-Local objects are stored under:
+Local blobs are stored under:
 
 ```text
-{settings.path}/{bucket}/{object-key}
+{settings.path}/{provider-bucket}/bucketmux-blobs/v1/{logical-bucket-namespace}/{random-id}
 ```
 
-Object keys are validated to reject path traversal such as `../secret`.
+The file name is never derived from the object key, so any valid S3 key (including `a`, `a/`, `a/child`, `..` or very long segments) is stored safely. `{provider-bucket}` is the provider `bucket` setting, or `bucketmux-data` when that is not a single path segment. See [Physical storage layout](#physical-storage-layout).
 
 ### Provider routing policies
 
@@ -435,8 +446,32 @@ Provider `settings` can define optional routing policies:
 | Setting | Effect |
 | --- | --- |
 | `cost_per_gb_month` | Lower cost wins when provider priority is tied. |
-| `max_object_size_bytes` | Skip the provider for larger objects. |
+| `max_object_size_bytes` | Skip the provider for larger objects. Defaults to 100 MB for `cloudinary`. |
 | `min_free_bytes` | Keep this amount of capacity free after routing an upload. |
+
+### Large uploads and timeouts
+
+| Setting | Applies to | Effect |
+| --- | --- | --- |
+| `multipart_threshold_bytes` | `s3-compatible`, `azure-blob`, `vercel-blob` | Upload larger objects in parts. Defaults: 100 MiB, 256 MiB (blocks) and 100 MiB. |
+| `multipart_part_size_bytes` | the same | Part size, 5 MiB to 4000 MiB. Defaults: 16 MiB, 16 MiB and 8 MiB. It grows automatically to stay within the provider's part count. |
+| `request_timeout_seconds` | remote providers | Deadline of requests without object content (default 60). Completing an S3 multipart upload gets five times as long. |
+| `stall_timeout_seconds` | remote providers | Cancel an object transfer that makes no progress for this long (default 120). The total duration of a transfer is not limited, and a slow client does not count. The wait for response headers after a request is sent is limited to two minutes. |
+
+Parts are streamed one after another and not buffered in memory. All parts but
+the last are equally sized, which Cloudflare R2 requires. A failed S3 upload is
+aborted. If the process dies first, the parts stay at the provider: keep a
+lifecycle rule that aborts incomplete multipart uploads (R2 does this after
+seven days by default). Such a rule is safe; rules that expire **objects** under
+`bucketmux-blobs/` are not. Uncommitted Azure blocks are discarded by Azure after
+a week. Vercel Blob has no abort request.
+
+Range requests are passed on to `local`, `s3-compatible` and `azure-blob`.
+Other providers deliver the whole object and BucketMux skips to the range.
+
+Quota reconciliation of a `local` provider measures every directory below its
+root, including the directories older releases named after logical buckets, so
+do not share that root with unrelated data or with another provider account.
 
 ### Cloudflare R2 / AWS S3 / MinIO / SeaweedFS
 
@@ -469,6 +504,10 @@ endpoint: "http://localhost:8333"
 region: "us-east-1"
 ```
 
+For Cloudflare R2 use `region: "auto"` and one provider entry per account or
+bucket; accounts are independent. BucketMux sends R2 none of the headers it does
+not support (ACLs, SSE, tagging, Object Lock or expected bucket owner).
+
 ### Cloudinary
 
 ```yaml
@@ -488,6 +527,19 @@ providers:
 
 Cloudinary is not S3-native. BucketMux uses a provider adapter so clients still talk to BucketMux through the same API.
 
+- New objects are stored as **raw** assets, byte for byte, whatever their type.
+  Image assets uploaded by earlier releases are still read and deleted.
+- Each object is uploaded in one request; chunked upload is not implemented, so
+  objects above 100 MB are not placed on Cloudinary. Set
+  `max_object_size_bytes` to your plan's limit if it is lower.
+- Assets are by default of delivery type `upload`: anyone who learns the random
+  delivery URL can fetch them. `settings.delivery_type: "authenticated"` makes
+  new assets require a signed URL. It changes only new uploads.
+- Deletes also invalidate CDN copies.
+- S3 clients never see the delivery URL. Objects written before BucketMux
+  computed its own ETags, which used to show that URL as their ETag, now show a
+  stable opaque value, so a cached `If-Match` on them no longer matches.
+
 ### Vercel Blob
 
 ```yaml
@@ -502,7 +554,7 @@ providers:
     priority: 50
     enabled: true
     settings:
-      access: "public" # or "private"
+      access: "private" # default; must match the access of the Blob store
       # Optional if the token already contains the store id.
       store_id: "STOREID"
 ```
@@ -512,9 +564,53 @@ Vercel Blob is not S3-native. BucketMux stores and retrieves objects through the
 Notes:
 
 - Use a Vercel Blob read-write token as `secret_key`.
-- `settings.access` defaults to `public` and may be set to `private`.
-- BucketMux sends `x-api-version: 12`, `x-vercel-blob-access`, `x-allow-overwrite: 1`, and `x-content-length` for uploads.
+- `settings.access` is `private` (default) or `public`. Other values are refused.
+- BucketMux sends `x-api-version: 13`, `x-vercel-blob-store-id`, `x-vercel-blob-access`, `x-allow-overwrite: 1`, and `x-content-length` for uploads, and uses the `/mpu` endpoint for large files.
+- The token is only sent to `https://*.blob.vercel-storage.com` and to the origin of a configured API endpoint. A `settings.blob_base_url` elsewhere is read without it, and is refused for `access: private`.
+- **Upgrading:** earlier releases treated a missing `access` as `public`. **If your store is public, set `access: "public"` before upgrading**, otherwise Vercel rejects new uploads (this rejection does not fail over to another provider, and the provider health test does not detect it). Existing blobs stay readable: while `access` is unset, reads try the private store host and then the public one. In the admin UI the access field now defaults to `private`; check it when you save an existing account again.
 - Vercel Blob pathnames use `/` as folder delimiters and are limited to safe, non-traversing paths.
+
+---
+
+## Physical storage layout
+
+Every upload, replica, migration copy and repair writes a **new, immutable blob** under a unique key inside the provider's configured remote bucket (S3 bucket, Azure container, Vercel Blob store, Cloudinary cloud or local directory):
+
+```text
+bucketmux-blobs/v1/{sanitized-logical-bucket}-{hash}/{32 random hex characters}
+```
+
+- The prefix `bucketmux-blobs/` is reserved. Do not store other data under it, and do not apply provider lifecycle rules to it: those objects are your data.
+- No existing blob is ever overwritten. The index switches to the new blob in one transaction, protected by a per-object generation, so a failed upload or a late background job cannot change the committed object.
+- A blob is deleted only when no current object, version, trash entry or replica references it. Deletions go through the durable `blob_cleanups` table. A failed provider delete does not fail the S3 request: it is retried with backoff (up to hourly), keeps counting against the provider quota until it succeeds, and raises a `blob_cleanup.failed` alert after five attempts. A provider cannot be deleted while it has rows in that table, indexed objects, versions, trash entries, replicas or running uploads: the admin API answers `409`.
+- Cleanups of a provider that is gone for good (account closed, credentials revoked) never finish. Give them up explicitly with `bucketmux admin providers abandon-cleanups ID --yes`, or `POST /admin/api/providers/{id}/cleanups/abandon` with `{"confirm":"Abandon cleanups permanently"}`, then delete the provider. This drops only its pending cleanups and expired upload records and releases their bytes from its usage; BucketMux does not contact the provider and never deletes those blobs afterwards. It answers `409` and changes nothing while the index still references the provider (delete or migrate that content first) or while an upload may still be writing to it. The record of an upload whose process died expires 24 hours after its last renewal. The response lists `orphaned_blobs`, which had no reference when checked, for you to delete by hand (some may already be gone), and `do_not_delete_blobs`, which are still referenced, possibly through another provider account that reaches the same storage, or could not be checked. The same keys are written to the audit log as `provider.cleanups_abandoned`, in the same transaction, so keep a copy if the response is lost. Check a key again before deleting it if anything has been written or imported since. Do not run an inventory import over that storage before you have deleted the orphans: blobs written by older releases could be imported again.
+- An upload is recorded there before it starts and the record is renewed while it runs, so long uploads are safe. If the process dies before indexing it, the blob is reclaimed 24 hours later. When a remote provider fails an upload without a definitive rejection, the blob is deleted again one hour later, in case the provider stored it late.
+- Inventory import only inserts unknown keys. It skips `bucketmux-blobs/`, the older `.bucketmux/` prefix, local temporary files and any blob the index or a pending cleanup already refers to, and it never repoints an existing object. It also skips a blob deleted since the listing was taken (with a five minute margin for clock skew); run the job again to import a blob recreated that soon after a deletion.
+- Blobs written by older releases can be shared by two provider accounts that spell one endpoint differently. Such a blob is kept while any account of the same kind still references the same remote bucket and key. This can leave a blob behind rather than delete data in use.
+- Repair only restores a primary that the provider reports as not found, or whose size or checksum disagrees. Other `HEAD` failures (throttling, credentials, outages) are reported without rewriting anything. The replica bytes are verified before use, and move migrations read the target copy back before releasing the source.
+
+### Finding the object behind a blob
+
+Blobs carry no object key. Look the physical key up in the metadata database (SQLite or PostgreSQL):
+
+```sql
+SELECT 'current' AS state, bucket, key, '' AS id, provider_account_id FROM objects WHERE remote_key = 'bucketmux-blobs/v1/...'
+UNION ALL SELECT 'version', bucket, key, version_id, provider_account_id FROM object_versions WHERE remote_key = 'bucketmux-blobs/v1/...'
+UNION ALL SELECT 'trash', bucket, key, id, provider_account_id FROM trash_objects WHERE remote_key = 'bucketmux-blobs/v1/...'
+UNION ALL SELECT 'replica', bucket, key, status, provider_account_id FROM object_replicas WHERE remote_key = 'bucketmux-blobs/v1/...'
+UNION ALL SELECT 'cleanup', bucket, key, status, provider_account_id FROM blob_cleanups WHERE remote_key = 'bucketmux-blobs/v1/...';
+```
+
+The admin object listing also returns `remoteBucket` and `remoteKey` for current objects. Because the database is the only mapping from blobs to keys, **back it up**: provider contents alone cannot be turned back into S3 objects.
+
+### Upgrading from the key-based layout
+
+- The schema upgrade runs at startup, only adds tables, columns and indexes, and on PostgreSQL widens byte-count columns from `INTEGER` to `BIGINT`. That conversion rewrites the affected tables under an exclusive lock, so plan a maintenance window for large indexes.
+- Existing blobs are **not moved or renamed**. Their stored remote bucket and key keep working for reads, versions, trash, replicas and deletes. They switch to the new layout when overwritten.
+- Data that older releases had already lost or merged (for example `a` and `a/` sharing one local file) cannot be recovered. BucketMux keeps such a shared blob until its last reference is gone.
+- Older `s3-compatible` or `azure-blob` rows whose key resolves outside the remote bucket (through `..`) are now rejected instead of being read or deleted outside it.
+- **Stop every replica before upgrading.** Running old and new versions against one database is unsafe.
+- **Downgrading is not supported.** Older releases cannot resolve new local blobs, delete blobs without checking the new references, ignore pending cleanups and do not maintain object generations. Take a database backup (and a consistent copy of local provider data) before upgrading, and restore both to go back. Objects written after the upgrade are lost by such a restore.
 
 ---
 
@@ -586,8 +682,8 @@ Do not enable virtual-hosted style unless you also configure DNS for bucket subd
 
 ## Uppy integration
 
-BucketMux is compatibility-tested with `@uppy/core` 6.0.0 and
-`@uppy/aws-s3` 6.0.0 in a real Chromium browser. It exposes signing helpers
+BucketMux is compatibility-tested with `@uppy/core` 6.3.2 and
+`@uppy/aws-s3` 6.3.1 in a real Chromium browser. It exposes signing helpers
 under:
 
 ```text
@@ -605,6 +701,11 @@ Supported flows:
 - multipart abort.
 
 The gateway also returns browser-friendly CORS headers and exposes `ETag`.
+
+The `/uppy/s3/multipart/list`, `/complete` and `/abort` helpers require the same
+`bucket` (default `images`) and `key` used to create the upload, together with
+`uploadId`. Send them in the JSON body, or as query parameters for `GET` list and
+`DELETE` abort.
 
 Configure Uppy 6 with a signing callback:
 
@@ -741,6 +842,17 @@ BucketMux supports S3-style multipart uploads:
 4. `DELETE /{bucket}/{key}?uploadId=...`
 5. `GET /{bucket}/{key}?uploadId=...`
 
+An upload ID is only valid for the bucket and key it was created for. Any other
+combination, like an unknown ID, returns `404 NoSuchUpload`.
+
+`CompleteMultipartUpload` verifies every integrity promise before committing, and refuses what it cannot verify:
+
+- `x-amz-checksum-{crc32,crc32c,crc64nvme,sha1,sha256}` as a full object checksum (CRC only) or a composite checksum of the part digests (all but CRC64NVME), selected by `x-amz-checksum-type` or a `-N` suffix. Without either, whichever form the algorithm supports must match.
+- per-part `<Checksum...>` elements of the same algorithms.
+- `x-amz-mp-object-size`.
+
+A mismatch returns `BadDigest` (`InvalidRequest` for the size) and keeps the upload. Other algorithms return `501 NotImplemented`.
+
 Multipart parts are staged under `server.multipart_staging_dir` before completion. It defaults to `${server.data_dir}/multipart`. Size the filesystem for concurrent uploads and mount the same directory on every replica.
 
 ---
@@ -758,7 +870,7 @@ buckets:
       - "minio-backup"
 ```
 
-When an object is uploaded, BucketMux writes the primary object according to placement rules and enqueues replica jobs for the selected providers. Background workers claim pending replicas, copy the object to the target providers, verify size and SHA-256 (downloading the replica when the provider does not return checksum metadata), and update replica status in the object index.
+Replicas belong to one object generation: copies of replaced or deleted content are discarded, and failover only reads replicas of the current generation. When an object is uploaded, BucketMux writes the primary object according to placement rules and enqueues replica jobs for the selected providers. Background workers claim pending replicas, copy the object to the target providers, verify size and SHA-256 (downloading the replica when the provider does not return checksum metadata), and update replica status in the object index.
 
 This keeps uploads fast. Database claims ensure that one replica job is owned by one worker at a time; transient failures use exponential backoff, exhausted retries raise a durable alert, and interrupted `running` jobs are returned to the queue after the stale-work timeout.
 
@@ -806,8 +918,10 @@ Useful endpoints:
 | `GET /admin/api/providers` | List providers. |
 | `POST /admin/api/providers` | Create or update provider. |
 | `DELETE /admin/api/providers/{id}` | Delete provider. |
+| `POST /admin/api/providers/{id}/cleanups/abandon` | Give up the pending blob cleanups of an unreachable provider. |
 | `GET /admin/api/buckets` | List buckets. |
 | `POST /admin/api/buckets` | Create or update bucket. |
+| `DELETE /admin/api/buckets/{name}` | Delete an empty bucket (`409` otherwise). |
 | `GET /admin/api/usage` | Storage usage by provider and bucket. |
 | `GET /admin/api/provider-health` | Provider health checks. |
 | `GET /admin/api/provider-quotas` | Configured, remote, reserved, available and monthly quota values. |
@@ -854,7 +968,8 @@ curl -u admin:change-me -X DELETE http://localhost:8080/admin/api/objects \
   }'
 ```
 
-The same read APIs and declarative apply workflow are available from the binary:
+The binary also manages a running server through this API. It never opens the
+database directly, so encryption and audit events keep applying:
 
 ```bash
 export BUCKETMUX_ADMIN_URL=http://localhost:8080
@@ -864,7 +979,29 @@ bucketmux admin inventory
 bucketmux admin repairs
 bucketmux admin openapi
 bucketmux admin apply desired-state.yaml
+
+printf '%s' "$S3_PROVIDER_SECRET" | bucketmux admin providers add \
+  --id archive --kind s3-compatible --endpoint https://s3.example.com \
+  --bucket remote-bucket --access-key AKIA... --enabled --secret-stdin
+bucketmux admin providers list --table
+bucketmux admin buckets create images --versioning
+bucketmux admin buckets delete scratch --yes
+bucketmux admin objects upload --bucket images --file ./demo.txt
+bucketmux admin objects download --bucket images --key demo.txt --out ./copy.txt
+bucketmux admin objects delete --bucket images --key demo.txt --confirm "Delete permanently"
+bucketmux admin status
+bucketmux admin help
 ```
+
+Provider secret keys are read only from stdin (`--secret-stdin`) or from
+`BUCKETMUX_PROVIDER_SECRET_KEY` (`--secret-env`), never from arguments.
+`providers delete`, `providers abandon-cleanups` and `buckets delete` require `--yes`. So do `buckets edit` when it disables
+versioning or trash, and `apply` when it would disable them on an existing
+bucket. `apply` replaces whole bucket records, so **omitting**
+`versioning_enabled` or `trash_enabled` disables it. Flag errors never repeat the
+values you typed. `objects download` uses a short-lived
+presigned URL, so `server.public_base_url`, when set, must be reachable from the
+machine running the CLI.
 
 ---
 
@@ -927,7 +1064,7 @@ Run the optional Postgres integration test with an existing database:
 ```bash
 BUCKETMUX_RUN_POSTGRES_INTEGRATION=1 \
 POSTGRES_DSN="postgres://bucketmux:bucketmux@localhost:5432/bucketmux?sslmode=disable" \
-go test ./internal/store -run TestPostgresStoreIntegration -count=1 -v
+go test ./internal/store -run 'TestPostgres(StoreIntegration|LargeByteValues|AtomicQuota|SafetyAcrossInstances)' -count=1 -v
 ```
 
 ---
@@ -1013,7 +1150,7 @@ To prevent merges when CI fails, protect `main` in the GitHub repository ruleset
 
 ## Testing
 
-Source builds and quality gates use Go 1.27.0. The version is pinned in
+Source builds and quality gates use Go 1.27.4. The version is pinned in
 `.go-version`, `go.mod`, Docker, and GitHub Actions.
 
 Run the full test suite:
@@ -1049,6 +1186,22 @@ make test-seaweedfs
 REDIS_ADDR=127.0.0.1:6379 make test-redis
 ```
 
+The provider adapters can also run against local emulators:
+
+```bash
+# Azurite, started with -e AZURITE_ACCOUNTS="devstoreaccount1:$KEY"
+BUCKETMUX_AZURITE_ENDPOINT=http://127.0.0.1:10000/devstoreaccount1 \
+BUCKETMUX_AZURITE_ACCOUNT_KEY="$KEY" \
+  go test ./internal/provider -run TestAzurite -count=1
+
+# Any S3 server; SeaweedFS verifies request signatures
+BUCKETMUX_S3_EMULATOR_ENDPOINT=http://127.0.0.1:8333 \
+BUCKETMUX_S3_EMULATOR_ACCESS_KEY=... BUCKETMUX_S3_EMULATOR_SECRET_KEY=... \
+  go test ./internal/provider -run TestEmulator -count=1
+```
+
+CI lints with staticcheck 2026.2.2 and golangci-lint v2.15.0.
+
 ---
 
 ## Security notes
@@ -1068,6 +1221,73 @@ Recommended baseline:
 
 BucketMux limits gateway uploads, multipart parts and admin mutation bodies; rejects cross-site admin mutations; uses constant-time Basic Auth comparison; and emits restrictive browser security headers. The production Nginx example also applies request and connection limits. These controls do not replace TLS, network isolation or external abuse monitoring.
 
+SigV4 requests, both header-signed and presigned, must sign `host` and every
+`x-amz-*` header they send. `x-amz-content-sha256` is the only exception: header
+authentication already binds it as the payload hash, and it has no effect on
+presigned requests.
+
+Browser POST policies follow the AWS rules. The policy must constrain `bucket`
+(exact match) and `key`, and every form field needs a condition, including
+`x-amz-algorithm`, `x-amz-credential` and `x-amz-date`. Only `x-amz-signature`,
+`policy`, `file` and `x-ignore-*` fields are exempt. Form fields cannot be
+repeated, and a `bucket` field must match the bucket in the URL.
+
+POST uploads are streamed. The `file` field must come last (later fields are
+ignored). The fields before it are limited to 100 fields and 64 KiB
+(`MaxPostPreDataLengthExceeded`), and the signature and policy are verified
+before the file is read. A file outside `content-length-range` returns
+`400 EntityTooLarge` or `400 EntityTooSmall`.
+
+### Scoped credential permissions
+
+Changing bucket settings needs its own permission:
+
+| Operation | Permission |
+|---|---|
+| Create a bucket | `s3:CreateBucket` |
+| `PUT ?versioning` | `s3:PutBucketVersioning` |
+| `PUT ?object-lock` | `s3:PutBucketObjectLockConfiguration` |
+| `DeleteBucket` | `s3:DeleteBucket` (the credential's prefix patterns must cover the whole bucket) |
+| `ListMultipartUploads` | `s3:ListBucketMultipartUploads` |
+
+Some powers are never implied by a role. A `read-write` credential with an
+**empty** permission list can read and write objects, but needs a permission list
+that grants them to:
+
+| Operation | Permission |
+|---|---|
+| Set or change retention (`PUT ?retention`, or the retention headers on uploads, copies and multipart or POST uploads) | `s3:PutObjectRetention` |
+| Set or **release** a legal hold (`PUT ?legal-hold`, or the legal hold header, `OFF` included) | `s3:PutObjectLegalHold` |
+| Bypass governance retention | `s3:BypassGovernanceRetention` |
+| `DeleteBucket` | `s3:DeleteBucket` |
+
+The root credential, `admin` credentials and the wildcards `*` and `s3:*` keep
+all of them.
+
+**Migration:**
+
+- A credential with an empty permission list that sets retention or legal holds,
+  or deletes buckets, now gets `403 AccessDenied`. Because a permission list
+  restricts a credential to what it names, give such a credential either `s3:*`,
+  or every permission it needs, for example `s3:GetObject`, `s3:PutObject`,
+  `s3:DeleteObject`, `s3:ListBucket`, `s3:ListAllMyBuckets`,
+  `s3:ListBucketMultipartUploads` and the new one.
+- A credential whose permission list names only `s3:CreateBucket` can no longer
+  change versioning or Object Lock settings. Add the permissions of the first
+  table if it must.
+
+### Object Lock rules
+
+Default retention takes either `Days` (1 to 36500) or `Years` (1 to 100), never
+both. The same limit applies to the admin API and YAML; the service refuses to
+start when the YAML sets days without a valid mode or outside the range. Invalid
+values already stored make uploads to that bucket fail until corrected, instead
+of storing unprotected objects. A stored retain-until date earlier than its
+object, as older releases could produce by arithmetic overflow, keeps the object
+locked until a new retention is set. Deletes, restores and attribute changes are
+conditional on the lock state in the database, so they hold across replicas.
+Lifecycle expiration only deletes the exact content it listed.
+
 BucketMux encrypts provider secrets at rest using `MASTER_KEY`, but anyone with admin access can configure storage behavior. Protect admin credentials accordingly.
 
 ---
@@ -1078,25 +1298,87 @@ BucketMux targets practical Core S3 compatibility. It does not aim to be a full 
 
 Implemented and covered by compatibility tests:
 
-- path-style buckets,
-- object put/get/head/delete, copy and multi-delete,
-- ListObjectsV2 with prefix, delimiter and continuation tokens,
-- multipart upload and browser presigned POST,
+- path-style buckets; object keys are opaque, so `//`, `.` and `..` are kept as written,
+- object put/get/head/delete, copy and multi-delete; deleting a missing key succeeds with `204`,
+- `DeleteBucket` for empty buckets,
+- ListObjects (v1 and v2) and ListObjectVersions with `prefix`, `delimiter`, markers or continuation tokens, `max-keys` and `encoding-type=url`, in UTF-8 binary order; objects without versions are listed as version `null`,
+- multipart upload, including ListMultipartUploads and ListParts pagination, and browser presigned POST,
+- `aws-chunked` uploads with trailing checksums, in both the AWS and the minio-go trailer forms,
+- reads and listings of a missing bucket return `NoSuchBucket` and never create it (uploads still do),
 - SigV4 header auth,
-- SigV4 presigned URLs,
+- SigV4 presigned URLs, including headers that an SDK moves into the query,
 - CORS for browser uploads,
-- range and conditional reads,
-- metadata and object tags,
+- range and conditional reads with S3 precedence, and `response-*` overrides,
+- standard headers (`Content-Type`, `Content-Disposition`, `Cache-Control`, `Content-Encoding`, `Content-Language`, `Expires`), lower-case user metadata and object tags,
+- S3 ETags: the MD5 of single-part objects and parts, and the `<md5 of part MD5s>-<parts>` form for multipart objects,
 - versioning and delete markers,
 - retention and legal hold,
 - S3-shaped bucket event notification configuration.
 
 Not currently implemented:
 
-- ACLs,
+- ACLs, server-side encryption (SSE-S3, SSE-KMS, SSE-C) and storage classes,
+- SigV2 signatures,
+- virtual-hosted-style URLs,
 - AWS IAM policy documents (BucketMux provides scoped keys and roles instead),
 - provider-native S3 replication configuration,
+- `partNumber` on `GetObject` and `HeadObject`,
 - all AWS-specific error edge cases.
+
+### Client behaviour
+
+**Clients.** Use path-style addressing (`forcePathStyle` / `UsePathStyle` when
+the endpoint is a host name). aws-cli v1 and botocore presign with legacy SigV2
+by default in `us-east-1`; set `signature_version = s3v4`.
+
+**Request modes the gateway does not provide are refused**, so that no client
+believes it got them. Any `x-amz-server-side-encryption*` header (including
+SSE-C and copy-source SSE-C) and `x-amz-website-redirect-location` return `501`.
+`x-amz-acl` accepts `private`, `bucket-owner-full-control` and
+`bucket-owner-read`; other ACLs and `x-amz-grant-*` return
+`400 AccessControlListNotSupported`. `x-amz-storage-class` accepts `STANDARD`
+and `REDUCED_REDUNDANCY` (stored as `STANDARD`); other classes return
+`400 InvalidStorageClass`. The same applies to POST form fields.
+
+**Presigned URLs.** `x-amz-meta-*`, `x-amz-tagging`, `x-amz-checksum-*`,
+`x-amz-acl` and `x-amz-storage-class` in the query act like the header; other
+`x-amz-*` parameters return `501`. A query checksum that is the digest of an
+empty body is ignored: aws-sdk-js signs it by default when it does not know the
+body. Any other query checksum is verified, which is stricter than AWS.
+
+**Buckets.** `DeleteBucket` returns `409 BucketNotEmpty` while the bucket has
+objects, versions, delete markers, trash entries, multipart uploads, replicas or
+pending migration, repair or inventory jobs. The check is atomic in the
+database, also across replicas: a write that loses the race fails with
+`NoSuchBucket`. Uploading to a missing bucket still creates it. **A bucket
+declared in YAML can be deleted, and is created again, empty, at the next
+start**; remove it from the configuration too.
+
+**Deletes.** Deleting a missing key returns `204`. Unlike S3, it creates no
+delete marker in a versioned bucket.
+
+**Errors** carry `RequestId` (also in `x-amz-request-id`) and `Resource`.
+Server and provider failures return `500 InternalError` without internal detail;
+the cause is logged with the request ID. (Earlier releases returned
+`502 ProviderError` with the provider message.)
+
+### Upgrading
+
+The schema changes are additive and applied at startup. Downgrading is not
+supported.
+
+- **Providers.** Read [Vercel Blob](#vercel-blob) before upgrading a public
+  store. Providers that an earlier release marked as having refused credentials
+  stay excluded until a provider health test succeeds.
+- **Permissions.** See [Scoped credential permissions](#scoped-credential-permissions).
+- **ETags.** New writes get S3 (MD5) ETags. Existing objects keep the ETag they
+  were stored with (a SHA-256 digest for the local provider), also after a
+  migration or repair, so cached ETags and `If-Match` keep working. Tools that
+  compare ETags with a local MD5 will not match such objects until they are
+  rewritten. The SHA-256 checksum is still stored and used for integrity.
+- Objects written by earlier releases have no stored standard headers.
+- Upgrade all replicas together: an older replica does not record S3 ETags or
+  headers, and does not honour bucket deletion.
 
 ---
 

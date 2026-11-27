@@ -5,77 +5,102 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/gnurub/bucketmux/internal/app"
 	"github.com/gnurub/bucketmux/internal/domain"
 )
 
 func (h *Handler) createMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	upload, err := h.svc.CreateMultipartUpload(r.Context(), bucket, key, r.Header.Get("Content-Type"))
+	// Ignoring these would let a client believe the object will be locked.
+	if hasObjectLockHeaders(r.Header) {
+		writeS3Error(w, http.StatusNotImplemented, "NotImplemented", "object lock headers are not supported on multipart uploads")
+		return
+	}
+	upload, err := h.svc.CreateMultipartUploadWith(r.Context(), domain.MultipartUpload{Bucket: bucket, Key: key, ContentType: r.Header.Get("Content-Type"),
+		Headers: requestStoredHeaders(r.Header), Metadata: objectMetadataFromHeaders(r.Header), Tags: parseTaggingHeader(r.Header.Get("X-Amz-Tagging"))})
 	if err != nil {
-		writeS3Error(w, http.StatusBadRequest, "CreateMultipartUploadFailed", err.Error())
+		h.writeObjectError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	_ = xml.NewEncoder(w).Encode(initiateMultipartUploadResult{Bucket: bucket, Key: key, UploadID: upload.UploadID})
 }
 
-func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, bucket, key string) {
+func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, bucket, key string, payload *payloadReader) {
 	uploadID := r.URL.Query().Get("uploadId")
 	partNumber, err := strconv.Atoi(r.URL.Query().Get("partNumber"))
 	if uploadID == "" || err != nil {
 		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "uploadId and numeric partNumber are required")
 		return
 	}
+	if hasHeader(r, "X-Amz-Copy-Source-Range") {
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "x-amz-copy-source-range requires x-amz-copy-source")
+		return
+	}
 	if r.ContentLength > h.svc.Config.Server.MaxMultipartPartBytes {
 		writeS3Error(w, http.StatusRequestEntityTooLarge, "EntityTooLarge", "multipart part exceeds the configured limit")
 		return
 	}
-	part, err := h.svc.UploadPart(r.Context(), uploadID, partNumber, r.Body)
+	part, err := h.svc.UploadPart(r.Context(), bucket, key, uploadID, partNumber, r.Body)
 	if err != nil {
 		h.writeObjectError(w, err)
 		return
 	}
+	payload.echoChecksum(w.Header())
 	w.Header().Set("ETag", part.ETag)
 	w.WriteHeader(http.StatusOK)
 }
 
+// maxCompleteMultipartBodyBytes fits 10,000 parts with their checksums.
+const maxCompleteMultipartBodyBytes = 4 << 20
+
 func (h *Handler) completeMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	uploadID := r.URL.Query().Get("uploadId")
-	var request completeMultipartUploadRequest
-	_ = xml.NewDecoder(r.Body).Decode(&request)
-	requestedParts := make([]int, 0, len(request.Parts))
-	for _, part := range request.Parts {
-		requestedParts = append(requestedParts, part.PartNumber)
+	condition, err := parseWriteCondition(r)
+	if err != nil {
+		writeS3Error(w, http.StatusNotImplemented, "NotImplemented", err.Error())
+		return
 	}
-	obj, err := h.svc.CompleteMultipartUpload(r.Context(), uploadID, requestedParts)
+	if hasObjectLockHeaders(r.Header) {
+		writeS3Error(w, http.StatusNotImplemented, "NotImplemented", "object lock headers are not supported on multipart uploads")
+		return
+	}
+	var request completeMultipartUploadRequest
+	if err := xml.NewDecoder(http.MaxBytesReader(w, r.Body, maxCompleteMultipartBodyBytes)).Decode(&request); err != nil {
+		writeS3Error(w, http.StatusBadRequest, "MalformedXML", "the CompleteMultipartUpload body is invalid: "+err.Error())
+		return
+	}
+	requestedParts := make([]app.CompletedPart, 0, len(request.Parts))
+	for _, part := range request.Parts {
+		digests, err := partDigests(part.Elements)
+		if err != nil {
+			h.writeObjectError(w, err)
+			return
+		}
+		requestedParts = append(requestedParts, app.CompletedPart{PartNumber: part.PartNumber, ETag: part.ETag, Digests: digests})
+	}
+	checks, err := completionChecks(r.Header, len(requestedParts))
 	if err != nil {
 		h.writeObjectError(w, err)
 		return
 	}
+	obj, err := h.svc.CompleteMultipartUpload(r.Context(), bucket, key, uploadID, requestedParts, condition, checks)
+	if err != nil {
+		h.writeObjectError(w, err)
+		return
+	}
+	if obj.VersionID != "" {
+		w.Header().Set("X-Amz-Version-Id", obj.VersionID)
+	}
 	w.Header().Set("Content-Type", "application/xml")
-	_ = xml.NewEncoder(w).Encode(completeMultipartUploadResult{Location: "/" + bucket + "/" + key, Bucket: bucket, Key: key, ETag: obj.ETag})
+	_ = xml.NewEncoder(w).Encode(completeMultipartUploadResult{Location: "/" + bucket + "/" + key, Bucket: bucket, Key: key, ETag: obj.ClientETag()})
 }
 
 func (h *Handler) abortMultipartUpload(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	if err := h.svc.AbortMultipartUpload(r.Context(), r.URL.Query().Get("uploadId")); err != nil {
+	if err := h.svc.AbortMultipartUpload(r.Context(), bucket, key, r.URL.Query().Get("uploadId")); err != nil {
 		h.writeObjectError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *Handler) listParts(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	uploadID := r.URL.Query().Get("uploadId")
-	parts, err := h.svc.ListMultipartParts(r.Context(), uploadID)
-	if err != nil {
-		h.writeObjectError(w, err)
-		return
-	}
-	result := listPartsResult{Bucket: bucket, Key: key, UploadID: uploadID, IsTruncated: false}
-	for _, part := range parts {
-		result.Parts = append(result.Parts, listPartEntry{PartNumber: part.PartNumber, ETag: part.ETag, Size: part.Size})
-	}
-	w.Header().Set("Content-Type", "application/xml")
-	_ = xml.NewEncoder(w).Encode(result)
 }
 
 type initiateMultipartUploadResult struct {
@@ -87,12 +112,14 @@ type initiateMultipartUploadResult struct {
 }
 
 type completeMultipartUploadRequest struct {
-	Parts []completePartRequest `xml:"Part"`
+	XMLName xml.Name              `xml:"CompleteMultipartUpload"`
+	Parts   []completePartRequest `xml:"Part"`
 }
 
 type completePartRequest struct {
-	PartNumber int    `xml:"PartNumber"`
-	ETag       string `xml:"ETag"`
+	PartNumber int           `xml:"PartNumber"`
+	ETag       string        `xml:"ETag"`
+	Elements   []partElement `xml:",any"`
 }
 
 type completeMultipartUploadResult struct {
@@ -102,20 +129,3 @@ type completeMultipartUploadResult struct {
 	Key      string   `xml:"Key"`
 	ETag     string   `xml:"ETag"`
 }
-
-type listPartsResult struct {
-	XMLName     xml.Name        `xml:"ListPartsResult"`
-	Bucket      string          `xml:"Bucket"`
-	Key         string          `xml:"Key"`
-	UploadID    string          `xml:"UploadId"`
-	IsTruncated bool            `xml:"IsTruncated"`
-	Parts       []listPartEntry `xml:"Part"`
-}
-
-type listPartEntry struct {
-	PartNumber int    `xml:"PartNumber"`
-	ETag       string `xml:"ETag"`
-	Size       int64  `xml:"Size"`
-}
-
-var _ = domain.MultipartPart{}

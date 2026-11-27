@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +53,16 @@ func FailoverEligible(err error) bool {
 	return ok && kind != FailurePermanent
 }
 
+// IsNotFound reports whether err proves that a blob does not exist. Any other
+// failure, such as throttling, leaves its state unknown.
+func IsNotFound(err error) bool {
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	var providerErr *Error
+	return errors.As(err, &providerErr) && providerErr.StatusCode == http.StatusNotFound
+}
+
 func HTTPError(op string, response *http.Response, responseBody string) error {
 	status := response.StatusCode
 	body := strings.ToLower(responseBody)
@@ -64,7 +75,8 @@ func HTTPError(op string, response *http.Response, responseBody string) error {
 		strings.Contains(body, "invalidaccesskeyid") || strings.Contains(body, "signaturedoesnotmatch") ||
 		strings.Contains(body, "expiredtoken") || strings.Contains(body, "authenticationfailed"):
 		kind = FailureCredentials
-	case status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable ||
+	// 420 is the rate limit status of the Cloudinary API.
+	case status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable || status == 420 ||
 		strings.Contains(body, "slowdown") || strings.Contains(body, "throttl") || strings.Contains(body, "serverbusy"):
 		kind = FailureThrottled
 	case status >= 500:

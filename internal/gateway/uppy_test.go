@@ -107,7 +107,7 @@ func TestUppyMultipartFlow(t *testing.T) {
 		completeParts = append(completeParts, map[string]any{"PartNumber": partNumber, "ETag": res.Header().Get("ETag")})
 	}
 
-	listed := postJSON[[]map[string]any](t, mux, "http://bucketmux.local/uppy/s3/multipart/list", map[string]any{"uploadId": created.UploadID})
+	listed := postJSON[[]map[string]any](t, mux, "http://bucketmux.local/uppy/s3/multipart/list", map[string]any{"bucket": "images", "key": created.Key, "uploadId": created.UploadID})
 	if len(listed) != 2 {
 		t.Fatalf("listed parts len = %d, want 2: %#v", len(listed), listed)
 	}
@@ -210,6 +210,8 @@ func newUppyTestMux(t *testing.T) (*http.ServeMux, func()) {
 		t.Fatalf("NewService() error = %v", err)
 	}
 	mux := http.NewServeMux()
+	// The multipart flow uses tiny parts; the 5 MiB minimum has its own test.
+	svc.MinMultipartPartBytes = 1
 	mux.Handle("/uppy/s3/", NewUppyHandler(svc))
 	mux.Handle("/", NewHandler(svc))
 	return mux, func() { _ = svc.Close() }

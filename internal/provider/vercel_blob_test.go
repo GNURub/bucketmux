@@ -80,7 +80,7 @@ func TestVercelBlobAdapterRoundTripAgainstAPIShape(t *testing.T) {
 
 	adapter := NewVercelBlobAdapter()
 	adapter.client = &http.Client{Transport: transport}
-	account := domain.ProviderAccount{ID: "vercel-test", Kind: domain.ProviderKindVercelBlob, Endpoint: "https://api.test/api/blob", Bucket: "vercel", SecretKey: "vercel_blob_rw_store123_secret", Enabled: true, Settings: map[string]string{"access": "public", "blob_base_url": "https://blob.test/blob"}}
+	account := domain.ProviderAccount{ID: "vercel-test", Kind: domain.ProviderKindVercelBlob, Endpoint: "https://api.test/api/blob", Bucket: "vercel", SecretKey: "vercel_blob_rw_store123_secret", Enabled: true, Settings: map[string]string{"access": "public", "blob_base_url": "https://api.test/blob"}}
 	stored, err := adapter.Put(context.Background(), account, domain.PutObjectInput{Bucket: "images", Key: "folder/cat.txt", Size: 3, ContentType: "text/plain"}, strings.NewReader("cat"))
 	if err != nil {
 		t.Fatalf("Put() error = %v", err)

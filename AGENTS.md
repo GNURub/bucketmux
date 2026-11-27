@@ -29,7 +29,7 @@ s3-like-switcher/
 | Task | Location | Notes |
 |------|----------|-------|
 | Startup flow | `cmd/bucketmux/main.go` | `CONFIG_PATH` -> `config.Load` -> `app.NewService` -> HTTP server. |
-| HTTP mount graph | `internal/httpserver/http.go` | `/healthz`, `/metrics`, `/uppy/s3/`, optional `/admin`, root gateway. |
+| HTTP mount graph | `internal/httpserver/http.go` | `/healthz`, `/readyz`, `/metrics`, `/uppy/s3/`, optional `/admin`, root gateway. Literal matching without `ServeMux`, so object keys are never cleaned. |
 | Core object lifecycle | `internal/app/service.go` | `PutObject`, `GetObject`, `DeleteObject`, bootstrap, worker startup. |
 | Public S3 behavior | `internal/gateway/handler.go`, `internal/gateway/auth.go` | Path-style buckets, SigV4, custom `X-S3LS-*` headers, range/CORS. |
 | Browser upload helpers | `internal/gateway/uppy.go` | Uppy direct and multipart helper endpoints. |
@@ -64,6 +64,7 @@ s3-like-switcher/
 - YAML config loads first; env vars override in `internal/config/config.go`.
 - Required startup secrets: `MASTER_KEY`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`; admin also needs `ADMIN_USER`/`ADMIN_PASSWORD` when enabled.
 - Prefer `store.sqlite.path`; `server.db_path` is deprecated but still supported for SQLite.
+- Physical blob keys are generated and immutable (`bucketmux-blobs/v1/...`); only the blob cleanup outbox deletes blobs. See README "Physical storage layout".
 - Provider secrets and hook headers are encrypted through `internal/crypto.SecretBox` before persistence.
 - Background workers start in `app.NewService`: hooks, migrations, replication.
 - Multi-instance mode should use Postgres plus Redis leases; compose mounts separate `/data` volumes per replica.

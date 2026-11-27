@@ -3,12 +3,16 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
 	"github.com/gnurub/bucketmux/internal/domain"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 const MigrationMoveConfirmationPhrase = "Migrate permanently"
@@ -208,29 +212,36 @@ func (s *Service) migrateObjectToProvider(ctx context.Context, obj domain.Object
 	}
 	body, _, err := sourceAdapter.Get(ctx, sourceAccount, obj)
 	if err != nil {
-		_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+		s.releaseReservation(ctx, reservation.ID)
 		return err
 	}
 	defer func() { _ = body.Close() }()
-	stored, err := s.putOnProvider(ctx, targetAccount, domain.PutObjectInput{Bucket: obj.Bucket, Key: obj.Key, Size: obj.Size, ContentType: obj.ContentType, ChecksumSHA256: obj.ChecksumSHA256}, body)
+	input := domain.PutObjectInput{Bucket: obj.Bucket, Key: obj.Key, Size: obj.Size, ContentType: obj.ContentType, ChecksumSHA256: obj.ChecksumSHA256}
+	sourceHash := sha256.New()
+	source := io.TeeReader(body, sourceHash)
+	stored, intentID, err := s.writeBlob(ctx, targetAccount, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+		return s.putOnProvider(ctx, targetAccount, attempt, source)
+	})
 	if err != nil {
-		_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+		s.releaseReservation(ctx, reservation.ID)
 		s.recordProviderWriteFailure(ctx, targetAccount, err)
 		return err
 	}
-	if stored.ChecksumSHA256 == "" {
-		stored.ChecksumSHA256 = obj.ChecksumSHA256
-	}
-	if err := s.Store.CommitProviderReservation(ctx, reservation.ID, stored.Size); err != nil {
-		_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+	// Reclaims the copy unless the index ends up referencing it.
+	defer s.discardBlob(ctx, intentID)
+	if err := s.Store.CommitProviderReservationForBlob(ctx, reservation.ID, stored.Size, intentID); err != nil {
+		s.releaseReservation(ctx, reservation.ID)
 		return err
 	}
-	if mode == domain.MigrationModeCopy {
-		_ = s.subtractExistingReplicaUsage(ctx, obj.Bucket, obj.Key, targetProviderID)
-		if err := s.Store.UpsertObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: targetProviderID, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: stored.ChecksumSHA256, Status: "succeeded"}); err != nil {
-			return err
-		}
-		return nil
+	// The source stream must have been complete, and the target must return
+	// exactly those bytes, before the copy can stand in for the source.
+	checksum := hex.EncodeToString(sourceHash.Sum(nil))
+	if obj.ChecksumSHA256 != "" && !strings.EqualFold(obj.ChecksumSHA256, checksum) {
+		return fmt.Errorf("source object %s/%s does not match its recorded checksum", obj.Bucket, obj.Key)
+	}
+	decryptedTarget, targetAdapter, err := s.providerForReplica(ctx, targetAccount)
+	if err != nil {
+		return err
 	}
 	migrated := obj
 	migrated.ProviderAccountID = targetProviderID
@@ -239,27 +250,26 @@ func (s *Service) migrateObjectToProvider(ctx context.Context, obj domain.Object
 	migrated.Size = stored.Size
 	migrated.ContentType = stored.ContentType
 	migrated.ETag = stored.ETag
-	migrated.ChecksumSHA256 = stored.ChecksumSHA256
-	if err := s.Store.PutObject(ctx, migrated); err != nil {
-		return err
+	migrated.ChecksumSHA256 = checksum
+	if err := verifyBlobContent(ctx, targetAdapter, decryptedTarget, migrated, obj.Size, checksum); err != nil {
+		return fmt.Errorf("verify migrated copy: %w", err)
 	}
-	if err := sourceAdapter.Delete(ctx, sourceAccount, obj); err == nil {
-		_ = s.Store.AddProviderUsage(ctx, sourceAccount.ID, -obj.Size)
+	var cleanups []string
+	if mode == domain.MigrationModeCopy {
+		cleanups, err = s.Store.CommitObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: targetProviderID, Generation: obj.Generation, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: checksum, Status: replicaStatusSucceeded}, false, intentID)
+	} else {
+		// Repoint the index only if it still holds the generation that was
+		// copied; otherwise the copy is stale and the source must be left alone.
+		cleanups, err = s.Store.RelocateObject(ctx, store.Relocation{From: obj, To: migrated, IntentID: intentID})
 	}
-	return nil
-}
-
-func (s *Service) subtractExistingReplicaUsage(ctx context.Context, bucket, key, providerID string) error {
-	replicas, err := s.Store.ListObjectReplicas(ctx, bucket, key)
+	if errors.Is(err, store.ErrGenerationConflict) {
+		return fmt.Errorf("object %s/%s changed during migration: %w", obj.Bucket, obj.Key, err)
+	}
 	if err != nil {
 		return err
 	}
-	for _, replica := range replicas {
-		if replica.ProviderAccountID == providerID && replica.Size > 0 && replica.Status == "succeeded" {
-			return s.Store.AddProviderUsage(ctx, providerID, -replica.Size)
-		}
-	}
-	return nil
+	s.runBlobCleanups(ctx, cleanups)
+	return s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
 }
 
 func newMigrationID() string {

@@ -107,6 +107,8 @@ func TestMiniStackS3EndToEnd(t *testing.T) {
 		t.Fatalf("range response = %+v", ranged)
 	}
 
+	// Every part but the last must reach the S3 minimum size.
+	firstPart := "hello " + strings.Repeat(" ", int(app.S3MinMultipartPartBytes))
 	created := doMiniStackGatewayRequest(t, auth, http.MethodPost, server.URL+"/images/"+multipartKey+"?uploads", "", map[string]string{"Content-Type": "text/plain"})
 	requireMiniStackStatus(t, created, http.StatusOK)
 	var upload initiateMultipartUploadResult
@@ -114,7 +116,7 @@ func TestMiniStackS3EndToEnd(t *testing.T) {
 		t.Fatalf("decode multipart creation: upload=%+v error=%v body=%q", upload, err, created.Body)
 	}
 
-	part1 := doMiniStackGatewayRequest(t, auth, http.MethodPut, server.URL+"/images/"+multipartKey+"?partNumber=1&uploadId="+upload.UploadID, "hello ", nil)
+	part1 := doMiniStackGatewayRequest(t, auth, http.MethodPut, server.URL+"/images/"+multipartKey+"?partNumber=1&uploadId="+upload.UploadID, firstPart, nil)
 	requireMiniStackStatus(t, part1, http.StatusOK)
 	part2 := doMiniStackGatewayRequest(t, auth, http.MethodPut, server.URL+"/images/"+multipartKey+"?partNumber=2&uploadId="+upload.UploadID, "from multipart", nil)
 	requireMiniStackStatus(t, part2, http.StatusOK)
@@ -124,7 +126,7 @@ func TestMiniStackS3EndToEnd(t *testing.T) {
 
 	multipartGet := doMiniStackGatewayRequest(t, auth, http.MethodGet, server.URL+"/images/"+multipartKey, "", nil)
 	requireMiniStackStatus(t, multipartGet, http.StatusOK)
-	if multipartGet.Body != "hello from multipart" {
+	if multipartGet.Body != firstPart+"from multipart" {
 		t.Fatalf("multipart GET body = %q", multipartGet.Body)
 	}
 

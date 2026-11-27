@@ -29,6 +29,19 @@ type PreparedPutAdapter interface {
 	PutPrepared(ctx context.Context, account domain.ProviderAccount, input domain.PutObjectInput, upload PreparedUpload) (domain.StoredObject, error)
 }
 
+// RangeReader is implemented by adapters that can read part of a blob without
+// transferring the bytes before it. The range must lie within the blob. The
+// returned record describes the whole object.
+type RangeReader interface {
+	GetRange(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord, offset, length int64) (io.ReadCloser, domain.ObjectRecord, error)
+}
+
+// UsageReporter measures the bytes an account occupies when listing its
+// configured bucket would not count them all.
+type UsageReporter interface {
+	UsedBytes(ctx context.Context, account domain.ProviderAccount) (int64, error)
+}
+
 // ObjectLister and BucketDiscoverer are optional capabilities. Adapters that
 // cannot enumerate their backing service remain valid storage targets while
 // the inventory API returns an explicit unsupported-capability error.

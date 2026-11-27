@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,10 +14,22 @@ import (
 
 var ErrObjectLocked = errors.New("object is protected by retention or legal hold")
 
+// ErrExpectationFailed reports that the object is no longer the one a
+// conditional delete was decided on, so nothing was deleted.
+var ErrExpectationFailed = errors.New("object changed since the delete was decided")
+
 type DeleteObjectOptions struct {
 	VersionID        string
 	BypassGovernance bool
 	Permanent        bool
+	// Expected limits a delete of the current object to this content.
+	// ModifiedBefore also requires it not to have been written after that time.
+	// Background expiry uses both so that it never deletes a newer write.
+	Expected       *domain.ObjectRecord
+	ModifiedBefore time.Time
+	// onlyUnversioned limits a delete of the current object to one without a
+	// version, which is what the version "null" names.
+	onlyUnversioned bool
 }
 
 type DeleteObjectResult struct {
@@ -38,140 +51,240 @@ func (s *Service) GetProtectedObject(ctx context.Context, bucket, key, versionID
 	return object, nil
 }
 
-func (s *Service) UpdateObjectProtection(ctx context.Context, object domain.ObjectRecord, bypassGovernance bool) error {
-	bucket, err := s.Store.GetBucket(ctx, object.Bucket)
+// SetObjectRetention changes the retention of an object version. Active
+// COMPLIANCE retention can only be extended. Active GOVERNANCE retention can be
+// shortened only with bypassGovernance.
+func (s *Service) SetObjectRetention(ctx context.Context, bucket, key, versionID, mode string, retainUntil time.Time, bypassGovernance bool) error {
+	if !validRetentionMode(mode) {
+		return fmt.Errorf("%w: retention mode must be GOVERNANCE or COMPLIANCE", ErrInvalidObjectLockRequest)
+	}
+	if !retainUntil.After(time.Now().UTC()) {
+		return fmt.Errorf("%w: retain-until date must be in the future", ErrInvalidObjectLockRequest)
+	}
+	if !domain.StorableRetainUntil(retainUntil) {
+		return fmt.Errorf("%w: retain-until date is out of range", ErrInvalidObjectLockRequest)
+	}
+	return s.updateObjectProtection(ctx, bucket, key, versionID, func(object *domain.ObjectRecord) error {
+		if object.RetainUntil.After(time.Now().UTC()) {
+			// S3 dates carry second precision.
+			shortens := retainUntil.Before(object.RetainUntil.Truncate(time.Second))
+			if object.RetentionMode == retentionCompliance && (mode != retentionCompliance || shortens) {
+				return ErrObjectLocked
+			}
+			if shortens && !bypassGovernance {
+				return ErrObjectLocked
+			}
+		}
+		object.RetentionMode = mode
+		object.RetainUntil = retainUntil
+		return nil
+	})
+}
+
+// SetObjectLegalHold places or releases the legal hold of an object version.
+func (s *Service) SetObjectLegalHold(ctx context.Context, bucket, key, versionID string, held bool) error {
+	return s.updateObjectProtection(ctx, bucket, key, versionID, func(object *domain.ObjectRecord) error {
+		object.LegalHold = held
+		return nil
+	})
+}
+
+func (s *Service) updateObjectProtection(ctx context.Context, bucketName, key, versionID string, apply func(*domain.ObjectRecord) error) error {
+	unlock, err := s.keyLocks.lock(ctx, bucketName, key)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	bucket, err := s.Store.GetBucket(ctx, bucketName)
 	if err != nil {
 		return err
 	}
 	if !bucket.ObjectLockEnabled {
-		return fmt.Errorf("object lock is not enabled for bucket")
+		return fmt.Errorf("%w: object lock is not enabled for bucket", ErrInvalidObjectLockRequest)
 	}
-	existing, err := s.GetProtectedObject(ctx, object.Bucket, object.Key, object.VersionID)
-	if err != nil {
-		return err
-	}
-	if existing.RetentionMode == "COMPLIANCE" && existing.RetainUntil.After(time.Now().UTC()) && object.RetainUntil.Before(existing.RetainUntil) {
-		return ErrObjectLocked
-	}
-	if existing.RetentionMode == "GOVERNANCE" && existing.RetainUntil.After(time.Now().UTC()) && object.RetainUntil.Before(existing.RetainUntil) && !bypassGovernance {
-		return ErrObjectLocked
-	}
-	existing.RetentionMode = object.RetentionMode
-	existing.RetainUntil = object.RetainUntil
-	existing.LegalHold = object.LegalHold
-	if existing.VersionID != "" {
-		if err := s.Store.UpdateObjectVersionProtection(ctx, existing); err != nil {
+	return s.rewriteObjectAttributes(ctx, bucketName, key, versionID, apply)
+}
+
+// rewriteObjectAttributes applies a change to the attributes of a version and,
+// when it is the current one, of the current object. Each row keeps its own
+// metadata and tags. Both get the same lock state, which apply derives from the
+// strongest one they carry, so a row that differs is never weakened by the other.
+func (s *Service) rewriteObjectAttributes(ctx context.Context, bucket, key, versionID string, apply func(*domain.ObjectRecord) error) error {
+	for attempt := 1; ; attempt++ {
+		err := s.Store.RewriteObjectAttributes(ctx, bucket, key, versionID, func(current, version *domain.ObjectRecord) error {
+			rows := make([]*domain.ObjectRecord, 0, 2)
+			for _, row := range []*domain.ObjectRecord{current, version} {
+				if row != nil {
+					rows = append(rows, row)
+				}
+			}
+			unifyLockState(rows, time.Now().UTC())
+			for _, row := range rows {
+				if err := apply(row); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if !errors.Is(err, store.ErrGenerationConflict) || attempt >= maxCommitAttempts {
 			return err
 		}
 	}
-	current, currentErr := s.Store.GetObject(ctx, existing.Bucket, existing.Key)
-	if currentErr == nil {
-		_ = s.Store.HydrateObjectAttributes(ctx, &current)
-		if current.VersionID == existing.VersionID {
-			return s.Store.PutObjectAttributes(ctx, existing)
+}
+
+// unifyLockState gives every row the strongest lock state among them.
+func unifyLockState(rows []*domain.ObjectRecord, now time.Time) {
+	// An active retention outranks a corrupt one, which fails closed and so
+	// outranks an expired one.
+	rank := func(row domain.ObjectRecord) int {
+		switch {
+		case row.RetentionMode == "" && row.RetainUntil.IsZero():
+			return 0
+		case row.RetainUntil.After(now):
+			return 3
+		case corruptRetention(row):
+			return 2
+		default:
+			return 1
 		}
 	}
-	if existing.VersionID == "" {
-		return s.Store.PutObjectAttributes(ctx, existing)
+	var strongest domain.ObjectRecord
+	held, compliance := false, false
+	for _, row := range rows {
+		held = held || row.LegalHold
+		compliance = compliance || row.RetentionMode == retentionCompliance && row.RetainUntil.After(now)
+		if order := cmp.Compare(rank(*row), rank(strongest)); order > 0 || order == 0 && row.RetainUntil.After(strongest.RetainUntil) {
+			strongest = *row
+		}
 	}
-	return nil
+	if compliance {
+		// COMPLIANCE on either row applies until the latest active deadline.
+		strongest.RetentionMode = retentionCompliance
+	}
+	for _, row := range rows {
+		row.LegalHold, row.RetentionMode, row.RetainUntil = held, strongest.RetentionMode, strongest.RetainUntil
+	}
 }
 
 func (s *Service) UpdateObjectTags(ctx context.Context, bucket, key, versionID string, tags map[string]string) error {
-	object, err := s.GetProtectedObject(ctx, bucket, key, versionID)
+	unlock, err := s.keyLocks.lock(ctx, bucket, key)
 	if err != nil {
 		return err
 	}
-	object.Tags = tags
-	if object.VersionID != "" {
-		if err := s.Store.UpdateObjectVersionProtection(ctx, object); err != nil {
-			return err
-		}
-	}
-	current, currentErr := s.Store.GetObject(ctx, bucket, key)
-	if currentErr == nil {
-		_ = s.Store.HydrateObjectAttributes(ctx, &current)
-		if current.VersionID == object.VersionID {
-			return s.Store.PutObjectAttributes(ctx, object)
-		}
-	}
-	if object.VersionID == "" {
-		return currentErr
-	}
-	return nil
+	defer unlock()
+	return s.rewriteObjectAttributes(ctx, bucket, key, versionID, func(object *domain.ObjectRecord) error {
+		object.Tags = tags
+		return nil
+	})
 }
 
 func (s *Service) DeleteObjectWithOptions(ctx context.Context, bucketName, key string, options DeleteObjectOptions) (DeleteObjectResult, error) {
+	unlock, err := s.keyLocks.lock(ctx, bucketName, key)
+	if err != nil {
+		return DeleteObjectResult{}, err
+	}
+	defer unlock()
 	bucket, err := s.Store.GetBucket(ctx, bucketName)
+	if errors.Is(err, store.ErrNotFound) {
+		// A missing bucket must stay distinct from a missing key, which S3
+		// clients delete successfully.
+		return DeleteObjectResult{}, fmt.Errorf("%w: %s: %w", ErrNoSuchBucket, bucketName, err)
+	}
 	if err != nil {
 		return DeleteObjectResult{}, err
 	}
+	if err := requireConsistentLockState(bucket); err != nil {
+		return DeleteObjectResult{}, err
+	}
+	remove := s.deleteCurrentObject
 	if options.VersionID != "" {
-		return s.deleteObjectVersion(ctx, bucket, key, options)
+		remove = s.deleteObjectVersion
+		unversioned, err := s.currentIsNullVersion(ctx, bucketName, key, options.VersionID)
+		if err != nil {
+			return DeleteObjectResult{}, err
+		}
+		if unversioned {
+			remove = s.deleteNullVersion
+		}
 	}
-	object, account, err := s.Store.GetObjectWithProvider(ctx, bucketName, key)
+	for attempt := 1; ; attempt++ {
+		result, err := remove(ctx, bucket, key, options)
+		if !errors.Is(err, store.ErrGenerationConflict) || attempt >= maxCommitAttempts {
+			return result, err
+		}
+	}
+}
+
+func (s *Service) deleteCurrentObject(ctx context.Context, bucket domain.Bucket, key string, options DeleteObjectOptions) (DeleteObjectResult, error) {
+	object, _, err := s.Store.GetObjectWithProvider(ctx, bucket.Name, key)
+	if errors.Is(err, store.ErrNotFound) {
+		// The join also finds nothing when the provider account is gone. Only a
+		// truly absent key may be reported as such.
+		if _, lookupErr := s.Store.GetObject(ctx, bucket.Name, key); !errors.Is(lookupErr, store.ErrNotFound) {
+			return DeleteObjectResult{}, errors.Join(errors.New("the provider of the object is unavailable"), lookupErr)
+		}
+	}
 	if err != nil {
 		return DeleteObjectResult{}, err
 	}
-	_ = s.Store.HydrateObjectAttributes(ctx, &object)
+	if err := s.Store.HydrateObjectAttributes(ctx, &object); err != nil {
+		return DeleteObjectResult{}, fmt.Errorf("load object lock state: %w", err)
+	}
+	// The commit is conditional on the generation read here, so these checks
+	// still hold when it applies.
+	if options.onlyUnversioned && object.VersionID != "" {
+		return DeleteObjectResult{}, ErrExpectationFailed
+	}
+	if expected := options.Expected; expected != nil && (object.Generation != expected.Generation || object.ETag != expected.ETag || !sameBlobAs(object, *expected)) {
+		return DeleteObjectResult{}, ErrExpectationFailed
+	}
+	if !options.ModifiedBefore.IsZero() && object.UpdatedAt.After(options.ModifiedBefore) {
+		return DeleteObjectResult{}, ErrExpectationFailed
+	}
 	if err := validateObjectDeletion(object, options); err != nil {
 		return DeleteObjectResult{}, err
 	}
-	if bucket.VersioningEnabled && !options.Permanent {
-		if object.VersionID == "" {
-			object.VersionID = "null"
-		}
-		if err := s.Store.PutObjectVersion(ctx, object); err != nil {
+	current := object
+	change := store.ObjectChange{Bucket: bucket.Name, Key: key, Current: &current}
+	var result DeleteObjectResult
+	switch {
+	case bucket.VersioningEnabled && !options.Permanent:
+		preserved, add, refresh, err := s.preserveAsVersion(ctx, object)
+		if err != nil {
 			return DeleteObjectResult{}, err
 		}
-		markerID := randomIdentifier("v-", 12)
-		if err := s.Store.PutObjectVersion(ctx, domain.ObjectRecord{Bucket: bucketName, Key: key, VersionID: markerID, IsDeleteMarker: true, CreatedAt: time.Now().UTC()}); err != nil {
-			return DeleteObjectResult{}, err
+		object, change.RefreshVersion = preserved, refresh
+		if add {
+			change.AddVersions = append(change.AddVersions, preserved)
 		}
-		s.deleteObjectReplicas(ctx, object)
-		if err := s.Store.DeleteObject(ctx, bucketName, key); err != nil {
-			return DeleteObjectResult{}, err
-		}
-		s.dispatchObjectHook(ctx, domain.HookEventObjectDeleted, object)
-		return DeleteObjectResult{VersionID: markerID, DeleteMarker: true}, nil
-	}
-	if bucket.TrashEnabled && !options.Permanent {
+		result = DeleteObjectResult{VersionID: randomIdentifier("v-", 12), DeleteMarker: true}
+		change.AddVersions = append(change.AddVersions, domain.ObjectRecord{Bucket: bucket.Name, Key: key, VersionID: result.VersionID, IsDeleteMarker: true, CreatedAt: time.Now().UTC()})
+	case bucket.TrashEnabled && !options.Permanent:
 		now := time.Now().UTC()
-		trash := domain.TrashRecord{ID: randomIdentifier("trash-", 10), Object: object, DeletedAt: now, PurgeAfter: now.Add(time.Duration(bucket.TrashRetentionDays) * 24 * time.Hour)}
-		if err := s.Store.PutTrashObject(ctx, trash); err != nil {
-			return DeleteObjectResult{}, err
-		}
-		s.deleteObjectReplicas(ctx, object)
-		if err := s.Store.DeleteObject(ctx, bucketName, key); err != nil {
-			return DeleteObjectResult{}, err
-		}
-		s.dispatchObjectHook(ctx, domain.HookEventObjectDeleted, object)
-		return DeleteObjectResult{}, nil
+		change.AddTrash = &domain.TrashRecord{ID: randomIdentifier("trash-", 10), Object: object, DeletedAt: now, PurgeAfter: now.Add(time.Duration(bucket.TrashRetentionDays) * 24 * time.Hour)}
 	}
-	account, adapter, err := s.providerForReplica(ctx, account)
-	if err != nil {
+	if err := s.applyObjectChange(ctx, change); err != nil {
 		return DeleteObjectResult{}, err
 	}
-	if err := adapter.Delete(ctx, account, object); err != nil {
-		return DeleteObjectResult{}, err
-	}
-	s.deleteObjectReplicas(ctx, object)
-	if err := s.Store.DeleteObject(ctx, bucketName, key); err != nil {
-		return DeleteObjectResult{}, err
-	}
-	_ = s.Store.AddProviderUsage(ctx, object.ProviderAccountID, -object.Size)
 	s.dispatchObjectHook(ctx, domain.HookEventObjectDeleted, object)
-	return DeleteObjectResult{}, nil
+	return result, nil
 }
 
 func validateObjectDeletion(object domain.ObjectRecord, options DeleteObjectOptions) error {
-	if object.LegalHold {
+	if object.LegalHold || corruptRetention(object) {
 		return ErrObjectLocked
 	}
 	if object.RetainUntil.After(time.Now().UTC()) && (object.RetentionMode == "COMPLIANCE" || !options.BypassGovernance) {
 		return ErrObjectLocked
 	}
 	return nil
+}
+
+// corruptRetention reports a deadline that precedes the object it protects.
+// Releases that computed it with overflowing arithmetic could store one, so it
+// stays locked until a new retention is set.
+func corruptRetention(object domain.ObjectRecord) bool {
+	return object.RetentionMode != "" && !object.RetainUntil.IsZero() && object.RetainUntil.Before(object.CreatedAt)
 }
 
 func (s *Service) deleteObjectVersion(ctx context.Context, bucket domain.Bucket, key string, options DeleteObjectOptions) (DeleteObjectResult, error) {
@@ -191,46 +304,56 @@ func (s *Service) deleteObjectVersion(ctx context.Context, bucket domain.Bucket,
 	if err := validateObjectDeletion(object, options); err != nil {
 		return DeleteObjectResult{}, err
 	}
-	account, adapter, err := s.providerForObject(ctx, object)
-	if err != nil {
-		return DeleteObjectResult{}, err
+	current, currentErr := s.Store.GetObject(ctx, bucket.Name, key)
+	if currentErr != nil && !errors.Is(currentErr, store.ErrNotFound) {
+		return DeleteObjectResult{}, currentErr
 	}
-	if err := adapter.Delete(ctx, account, object); err != nil {
-		return DeleteObjectResult{}, err
-	}
-	if err := s.Store.DeleteObjectVersion(ctx, bucket.Name, key, object.VersionID); err != nil {
-		return DeleteObjectResult{}, err
-	}
-	if current, currentErr := s.Store.GetObject(ctx, bucket.Name, key); currentErr == nil {
-		_ = s.Store.HydrateObjectAttributes(ctx, &current)
-		if current.VersionID == object.VersionID {
-			s.deleteObjectReplicas(ctx, current)
-			if err := s.Store.DeleteObject(ctx, bucket.Name, key); err != nil {
+	isCurrent := false
+	if currentErr == nil {
+		if err := s.Store.HydrateObjectAttributes(ctx, &current); err != nil {
+			return DeleteObjectResult{}, fmt.Errorf("load object lock state: %w", err)
+		}
+		if isCurrent = current.VersionID == object.VersionID; isCurrent {
+			if err := validateObjectDeletion(current, options); err != nil {
 				return DeleteObjectResult{}, err
-			}
-			versions, err := s.Store.ListObjectVersions(ctx, bucket.Name, key, 1000)
-			if err != nil {
-				return DeleteObjectResult{}, err
-			}
-			for _, previous := range versions {
-				if previous.Key != key {
-					continue
-				}
-				if previous.IsDeleteMarker {
-					break
-				}
-				if err := s.restoreVersionAsCurrent(ctx, bucket, previous); err != nil {
-					return DeleteObjectResult{}, err
-				}
-				break
 			}
 		}
 	}
-	_ = s.Store.AddProviderUsage(ctx, object.ProviderAccountID, -object.Size)
+	change := store.ObjectChange{Bucket: bucket.Name, Key: key, RemoveVersion: &object}
+	if isCurrent {
+		change.Current = &current
+	}
+	if err := s.applyObjectChange(ctx, change); err != nil {
+		return DeleteObjectResult{}, err
+	}
+	if isCurrent {
+		if err := s.restoreLatestObjectVersion(ctx, bucket, key); err != nil {
+			return DeleteObjectResult{}, err
+		}
+	}
 	return DeleteObjectResult{VersionID: object.VersionID}, nil
 }
 
+// restoreLatestObjectVersion makes the newest version current again. It never
+// replaces an existing current object, which may not be listed as a version.
 func (s *Service) restoreLatestObjectVersion(ctx context.Context, bucket domain.Bucket, key string) error {
+	for attempt := 1; ; attempt++ {
+		err := s.tryRestoreLatestObjectVersion(ctx, bucket, key)
+		if !errors.Is(err, store.ErrGenerationConflict) {
+			return err
+		}
+		// Another writer made the key current, or removed or locked the
+		// version, so the choice is made again from the new state.
+		if attempt >= maxCommitAttempts {
+			return nil
+		}
+	}
+}
+
+func (s *Service) tryRestoreLatestObjectVersion(ctx context.Context, bucket domain.Bucket, key string) error {
+	if _, err := s.Store.GetObject(ctx, bucket.Name, key); !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
 	versions, err := s.Store.ListObjectVersions(ctx, bucket.Name, key, 1000)
 	if err != nil {
 		return err
@@ -248,40 +371,58 @@ func (s *Service) restoreLatestObjectVersion(ctx context.Context, bucket domain.
 }
 
 func (s *Service) restoreVersionAsCurrent(ctx context.Context, bucket domain.Bucket, object domain.ObjectRecord) error {
-	if err := s.Store.PutObject(ctx, object); err != nil {
-		return err
-	}
-	if err := s.Store.PutObjectAttributes(ctx, object); err != nil {
-		return err
-	}
 	targets := replicaTargets(bucket, object.ProviderAccountID)
-	if len(targets) == 0 {
-		return nil
+	object.ReplicaStatus = "none"
+	if len(targets) > 0 {
+		object.ReplicaStatus = "pending"
 	}
-	object.ReplicaStatus = "pending"
-	if err := s.Store.PutObject(ctx, object); err != nil {
-		return err
+	object.Generation = newGeneration()
+	object.UpdatedAt = time.Now().UTC()
+	err := s.applyObjectChange(ctx, store.ObjectChange{Bucket: object.Bucket, Key: object.Key, Next: &object, RequireVersionID: object.VersionID, ReplicaTargets: targets})
+	if err == nil && len(targets) > 0 {
+		signalWorker(s.replicationWake)
 	}
-	return s.enqueueObjectReplicas(ctx, object, targets)
+	return err
 }
 
 func (s *Service) GetObjectVersion(ctx context.Context, bucket, key, versionID string) (io.ReadCloser, domain.ObjectRecord, error) {
+	content, err := s.OpenObject(ctx, bucket, key, versionID, nil)
+	return content.Body, content.Object, err
+}
+
+// OpenObject reads the current object, or the version named by a non-empty
+// versionID, asking providers that can for the selected range only.
+func (s *Service) OpenObject(ctx context.Context, bucket, key, versionID string, selected RangeSelector) (ObjectContent, error) {
+	if versionID == "" {
+		return s.openCurrentObject(ctx, bucket, key, selected)
+	}
+	if unversioned, err := s.currentIsNullVersion(ctx, bucket, key, versionID); err != nil {
+		return ObjectContent{}, err
+	} else if unversioned {
+		return s.openCurrentObject(ctx, bucket, key, selected)
+	}
 	object, err := s.Store.GetObjectVersion(ctx, bucket, key, versionID)
 	if err != nil {
-		return nil, domain.ObjectRecord{}, err
+		return ObjectContent{}, err
 	}
 	if object.IsDeleteMarker {
-		return nil, object, store.ErrNotFound
+		return ObjectContent{Object: object}, store.ErrNotFound
 	}
 	account, adapter, err := s.providerForObject(ctx, object)
 	if err != nil {
-		return nil, object, err
+		return ObjectContent{Object: object}, err
 	}
-	body, served, err := adapter.Get(ctx, account, object)
-	return body, served, err
+	content, err := readBlob(ctx, adapter, account, object, object, selected)
+	content.Object = asIndexed(content.Object, object)
+	return content, err
 }
 
 func (s *Service) HeadObjectVersion(ctx context.Context, bucket, key, versionID string) (domain.ObjectRecord, error) {
+	if unversioned, err := s.currentIsNullVersion(ctx, bucket, key, versionID); err != nil {
+		return domain.ObjectRecord{}, err
+	} else if unversioned {
+		return s.HeadObject(ctx, bucket, key)
+	}
 	object, err := s.Store.GetObjectVersion(ctx, bucket, key, versionID)
 	if err != nil {
 		return domain.ObjectRecord{}, err
@@ -293,7 +434,8 @@ func (s *Service) HeadObjectVersion(ctx context.Context, bucket, key, versionID 
 	if err != nil {
 		return object, err
 	}
-	return adapter.Head(ctx, account, object)
+	head, err := adapter.Head(ctx, account, object)
+	return asIndexed(head, object), err
 }
 
 func (s *Service) RestoreTrashObject(ctx context.Context, id string) (domain.ObjectRecord, error) {
@@ -301,49 +443,40 @@ func (s *Service) RestoreTrashObject(ctx context.Context, id string) (domain.Obj
 	if err != nil {
 		return domain.ObjectRecord{}, err
 	}
+	unlock, err := s.keyLocks.lock(ctx, trash.Object.Bucket, trash.Object.Key)
+	if err != nil {
+		return domain.ObjectRecord{}, err
+	}
+	defer unlock()
 	if _, err := s.Store.GetObject(ctx, trash.Object.Bucket, trash.Object.Key); err == nil {
 		return domain.ObjectRecord{}, fmt.Errorf("object already exists")
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return domain.ObjectRecord{}, err
 	}
-	if err := s.Store.PutObject(ctx, trash.Object); err != nil {
+	restored := trash.Object
+	restored.Generation = newGeneration()
+	restored.UpdatedAt = time.Now().UTC()
+	err = s.applyObjectChange(ctx, store.ObjectChange{Bucket: restored.Bucket, Key: restored.Key, Next: &restored, RemoveTrash: &trash})
+	if errors.Is(err, store.ErrGenerationConflict) {
+		return domain.ObjectRecord{}, fmt.Errorf("object already exists")
+	}
+	if err != nil {
 		return domain.ObjectRecord{}, err
 	}
-	if err := s.Store.PutObjectAttributes(ctx, trash.Object); err != nil {
-		return domain.ObjectRecord{}, err
-	}
-	if err := s.Store.DeleteTrashObject(ctx, id); err != nil {
-		return domain.ObjectRecord{}, err
-	}
-	return trash.Object, nil
+	return restored, nil
 }
 
+// PurgeTrashObject removes a trash entry and reclaims its blob when nothing
+// else references it. A failed physical delete is retried in the background.
 func (s *Service) PurgeTrashObject(ctx context.Context, id string) error {
 	trash, err := s.Store.GetTrashObject(ctx, id)
 	if err != nil {
 		return err
 	}
-	account, adapter, err := s.providerForObject(ctx, trash.Object)
+	unlock, err := s.keyLocks.lock(ctx, trash.Object.Bucket, trash.Object.Key)
 	if err != nil {
 		return err
 	}
-	if err := adapter.Delete(ctx, account, trash.Object); err != nil {
-		return err
-	}
-	if err := s.Store.DeleteTrashObject(ctx, id); err != nil {
-		return err
-	}
-	return s.Store.AddProviderUsage(ctx, trash.Object.ProviderAccountID, -trash.Object.Size)
-}
-
-func (s *Service) cleanupOverwrittenObject(ctx context.Context, previous, current domain.ObjectRecord) error {
-	_ = s.Store.AddProviderUsage(ctx, previous.ProviderAccountID, -previous.Size)
-	if previous.ProviderAccountID == current.ProviderAccountID && previous.RemoteBucket == current.RemoteBucket && previous.RemoteKey == current.RemoteKey {
-		return nil
-	}
-	account, adapter, err := s.providerForObject(ctx, previous)
-	if err != nil {
-		return err
-	}
-	return adapter.Delete(ctx, account, previous)
+	defer unlock()
+	return s.applyObjectChange(ctx, store.ObjectChange{Bucket: trash.Object.Bucket, Key: trash.Object.Key, RemoveTrash: &trash})
 }

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,7 +10,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -23,17 +23,27 @@ import (
 
 const azureStorageVersion = "2023-11-03"
 
+const (
+	// Metadata names must be C# identifiers, so they cannot contain a hyphen.
+	azureChecksumHeader = "x-ms-meta-bucketmux_sha256"
+	// azureLegacyChecksumHeader is the name earlier releases sent.
+	azureLegacyChecksumHeader = "x-ms-meta-bucketmux-sha256"
+)
+
+// azureMultipart follows the limits of service version 2019-12-12 and later:
+// 5,000 MiB for Put Blob and 4,000 MiB per block, up to 50,000 blocks.
+var azureMultipart = multipartPlan{defaultThreshold: 256 << 20, maxSingle: 5000 << 20, defaultPartSize: defaultPartSize, maxPartSize: 4000 << 20, maxParts: 50000}
+
+func azureChecksum(header http.Header) string {
+	return firstNonEmpty(header.Get(azureChecksumHeader), header.Get(azureLegacyChecksumHeader))
+}
+
 type AzureBlobAdapter struct {
 	client *http.Client
 }
 
 func NewAzureBlobAdapter() *AzureBlobAdapter {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	transport.ResponseHeaderTimeout = 15 * time.Second
-	transport.TLSHandshakeTimeout = 10 * time.Second
-	transport.ExpectContinueTimeout = time.Second
-	return &AzureBlobAdapter{client: &http.Client{Transport: transport}}
+	return &AzureBlobAdapter{client: &http.Client{Transport: newTransport()}}
 }
 
 func (a *AzureBlobAdapter) Put(ctx context.Context, account domain.ProviderAccount, input domain.PutObjectInput, body io.Reader) (domain.StoredObject, error) {
@@ -42,58 +52,139 @@ func (a *AzureBlobAdapter) Put(ctx context.Context, account domain.ProviderAccou
 	if err != nil {
 		return domain.StoredObject{}, err
 	}
+	blockSize, err := azureMultipart.partSize(account, input.Size)
+	if err != nil {
+		return domain.StoredObject{}, err
+	}
 	hash := sha256.New()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, io.TeeReader(body, hash))
+	source := io.TeeReader(body, hash)
+	var etag string
+	if blockSize > 0 {
+		etag, err = a.putBlocks(ctx, account, endpoint, input, source, blockSize)
+	} else {
+		etag, err = a.upload(ctx, account, "put azure blob", endpoint, source, input.Size, func(header http.Header) {
+			header.Set("x-ms-blob-type", "BlockBlob")
+			if input.ContentType != "" {
+				header.Set("Content-Type", input.ContentType)
+			}
+			if input.ChecksumSHA256 != "" {
+				header.Set(azureChecksumHeader, input.ChecksumSHA256)
+			}
+		})
+	}
 	if err != nil {
 		return domain.StoredObject{}, err
-	}
-	req.ContentLength = input.Size
-	req.Header.Set("x-ms-blob-type", "BlockBlob")
-	if input.ContentType != "" {
-		req.Header.Set("Content-Type", input.ContentType)
-	}
-	if input.ChecksumSHA256 != "" {
-		req.Header.Set("x-ms-meta-bucketmux-sha256", input.ChecksumSHA256)
-	}
-	res, err := a.do(req, account)
-	if err != nil {
-		return domain.StoredObject{}, err
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		responseBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return domain.StoredObject{}, HTTPError("put azure blob", res, string(responseBody))
 	}
 	checksum := input.ChecksumSHA256
 	if checksum == "" {
 		checksum = hex.EncodeToString(hash.Sum(nil))
 	}
-	return domain.StoredObject{ProviderAccountID: account.ID, RemoteBucket: account.Bucket, RemoteKey: remoteKey, Size: input.Size, ContentType: input.ContentType, ETag: res.Header.Get("ETag"), ChecksumSHA256: checksum}, nil
+	return domain.StoredObject{ProviderAccountID: account.ID, RemoteBucket: account.Bucket, RemoteKey: remoteKey, Size: input.Size, ContentType: input.ContentType, ETag: etag, ChecksumSHA256: checksum}, nil
+}
+
+// upload sends one PUT request carrying size bytes and returns its ETag.
+func (a *AzureBlobAdapter) upload(ctx context.Context, account domain.ProviderAccount, op, endpoint string, body io.Reader, size int64, setHeaders func(http.Header)) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	setUploadBody(req, body, size)
+	setHeaders(req.Header)
+	if err := signAzureRequest(req, account); err != nil {
+		return "", err
+	}
+	res, err := sendTransfer(a.client, req, account)
+	if err != nil {
+		return "", &Error{Op: op, Kind: FailureUnavailable, Err: err}
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return "", azureResponseError(op, res)
+	}
+	return res.Header.Get("ETag"), nil
+}
+
+// putBlocks stages the blob in blocks and then commits them. Nothing is visible
+// before the commit. Azure discards uncommitted blocks after a week, and
+// deleting the blob name discards them sooner.
+func (a *AzureBlobAdapter) putBlocks(ctx context.Context, account domain.ProviderAccount, endpoint string, input domain.PutObjectInput, body io.Reader, blockSize int64) (string, error) {
+	var blockList struct {
+		XMLName xml.Name `xml:"BlockList"`
+		Latest  []string `xml:"Latest"`
+	}
+	err := eachPart(body, input.Size, blockSize, func(number int, block io.Reader, length int64) error {
+		// The IDs of one blob must all have the same length.
+		id := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "bucketmux-%08d", number))
+		blockList.Latest = append(blockList.Latest, id)
+		target := endpoint + "?" + url.Values{"comp": {"block"}, "blockid": {id}}.Encode()
+		_, err := a.upload(ctx, account, "put azure block", target, block, length, func(http.Header) {})
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	payload, err := xml.Marshal(blockList)
+	if err != nil {
+		return "", err
+	}
+	return a.upload(ctx, account, "commit azure block list", endpoint+"?comp=blocklist", bytes.NewReader(payload), int64(len(payload)), func(header http.Header) {
+		header.Set("Content-Type", "application/xml")
+		if input.ContentType != "" {
+			header.Set("x-ms-blob-content-type", input.ContentType)
+		}
+		if input.ChecksumSHA256 != "" {
+			header.Set(azureChecksumHeader, input.ChecksumSHA256)
+		}
+	})
 }
 
 func (a *AzureBlobAdapter) Get(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (io.ReadCloser, domain.ObjectRecord, error) {
-	endpoint, err := azureBlobURL(account, obj.RemoteBucket, obj.RemoteKey)
-	if err != nil {
-		return nil, obj, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, obj, err
-	}
-	res, err := a.do(req, account)
+	const op = "get azure blob"
+	res, err := a.download(ctx, account, op, obj, "")
 	if err != nil {
 		return nil, obj, err
 	}
 	if res.StatusCode != http.StatusOK {
 		defer func() { _ = res.Body.Close() }()
-		responseBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return nil, obj, HTTPError("get azure blob", res, string(responseBody))
+		return nil, obj, azureResponseError(op, res)
 	}
 	obj.Size = res.ContentLength
 	obj.ETag = res.Header.Get("ETag")
 	obj.ContentType = res.Header.Get("Content-Type")
-	obj.ChecksumSHA256 = res.Header.Get("x-ms-meta-bucketmux-sha256")
+	obj.ChecksumSHA256 = azureChecksum(res.Header)
 	return res.Body, obj, nil
+}
+
+func (a *AzureBlobAdapter) GetRange(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord, offset, length int64) (io.ReadCloser, domain.ObjectRecord, error) {
+	const op = "get azure blob range"
+	res, err := a.download(ctx, account, op, obj, fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+	if err != nil {
+		return nil, obj, err
+	}
+	body, err := rangedBody(op, res, offset, length)
+	return body, obj, err
+}
+
+func (a *AzureBlobAdapter) download(ctx context.Context, account domain.ProviderAccount, op string, obj domain.ObjectRecord, byteRange string) (*http.Response, error) {
+	endpoint, err := azureBlobURL(account, obj.RemoteBucket, obj.RemoteKey)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if byteRange != "" {
+		req.Header.Set("Range", byteRange)
+	}
+	if err := signAzureRequest(req, account); err != nil {
+		return nil, err
+	}
+	res, err := sendTransfer(a.client, req, account)
+	if err != nil {
+		return nil, &Error{Op: op, Kind: FailureUnavailable, Err: err}
+	}
+	return res, nil
 }
 
 func (a *AzureBlobAdapter) Head(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (domain.ObjectRecord, error) {
@@ -101,6 +192,8 @@ func (a *AzureBlobAdapter) Head(ctx context.Context, account domain.ProviderAcco
 	if err != nil {
 		return obj, err
 	}
+	ctx, cancel := controlContext(ctx, account)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
 	if err != nil {
 		return obj, err
@@ -111,13 +204,12 @@ func (a *AzureBlobAdapter) Head(ctx context.Context, account domain.ProviderAcco
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return obj, HTTPError("head azure blob", res, string(responseBody))
+		return obj, azureResponseError("head azure blob", res)
 	}
 	obj.Size = res.ContentLength
 	obj.ETag = res.Header.Get("ETag")
 	obj.ContentType = res.Header.Get("Content-Type")
-	obj.ChecksumSHA256 = res.Header.Get("x-ms-meta-bucketmux-sha256")
+	obj.ChecksumSHA256 = azureChecksum(res.Header)
 	return obj, nil
 }
 
@@ -126,20 +218,36 @@ func (a *AzureBlobAdapter) Delete(ctx context.Context, account domain.ProviderAc
 	if err != nil {
 		return err
 	}
+	ctx, cancel := controlContext(ctx, account)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
 		return err
 	}
+	// A blob with snapshots is only deleted together with them.
+	req.Header.Set("x-ms-delete-snapshots", "include")
 	res, err := a.do(req, account)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
-	if (res.StatusCode < 200 || res.StatusCode > 299) && res.StatusCode != http.StatusNotFound {
-		responseBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return HTTPError("delete azure blob", res, string(responseBody))
+	if res.StatusCode >= 200 && res.StatusCode <= 299 {
+		return nil
 	}
-	return nil
+	err = azureResponseError("delete azure blob", res)
+	// A blob that is already gone is deleted. A missing container is not: it
+	// usually means the provider is misconfigured.
+	if res.StatusCode == http.StatusNotFound && res.Header.Get("x-ms-error-code") == "BlobNotFound" {
+		return nil
+	}
+	return err
+}
+
+// azureResponseError classifies a failure. HEAD responses have no body, so the
+// error code header stands in for it.
+func azureResponseError(op string, res *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	return HTTPError(op, res, firstNonEmpty(string(body), res.Header.Get("x-ms-error-code")))
 }
 
 func (a *AzureBlobAdapter) Health(ctx context.Context, account domain.ProviderAccount) domain.ProviderHealth {
@@ -155,6 +263,8 @@ func (a *AzureBlobAdapter) Health(ctx context.Context, account domain.ProviderAc
 	query := parsed.Query()
 	query.Set("restype", "container")
 	parsed.RawQuery = query.Encode()
+	ctx, cancel := controlContext(ctx, account)
+	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, parsed.String(), nil)
 	res, err := a.do(req, account)
 	if err != nil {
@@ -197,6 +307,8 @@ func (a *AzureBlobAdapter) DiscoverBuckets(ctx context.Context, account domain.P
 	query := parsed.Query()
 	query.Set("comp", "list")
 	parsed.RawQuery = query.Encode()
+	ctx, cancel := controlContext(ctx, account)
+	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	res, err := a.do(req, account)
 	if err != nil {
@@ -254,6 +366,8 @@ func (a *AzureBlobAdapter) ListObjects(ctx context.Context, account domain.Provi
 		query.Set("marker", continuationToken)
 	}
 	parsed.RawQuery = query.Encode()
+	ctx, cancel := controlContext(ctx, account)
+	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	res, err := a.do(req, account)
 	if err != nil {
@@ -310,7 +424,14 @@ func azureContainerURL(account domain.ProviderAccount, container string) (string
 	return parsed.String(), nil
 }
 
+func (a *AzureBlobAdapter) BlobLocation(account domain.ProviderAccount, obj domain.ObjectRecord) (string, error) {
+	return azureBlobURL(account, obj.RemoteBucket, obj.RemoteKey)
+}
+
 func azureBlobURL(account domain.ProviderAccount, container, key string) (string, error) {
+	if err := confinedBlobPath(container, key); err != nil {
+		return "", err
+	}
 	root, err := azureContainerURL(account, container)
 	if err != nil {
 		return "", err

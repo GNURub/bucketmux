@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +32,8 @@ type Principal struct {
 	Permissions    []string
 	BucketPatterns []string
 	PrefixPatterns []string
+	// signing is set only for SigV4 header authentication.
+	signing *signingContext
 }
 
 type postPolicyDocument struct {
@@ -87,10 +90,13 @@ func (a *Authenticator) Authenticate(r *http.Request) (Principal, bool) {
 		}
 		return principalFromCredential(credential), true
 	}
-	if !a.authorizeHeaderCredential(r, credential) {
+	signing, ok := a.authorizeHeaderCredential(r, credential)
+	if !ok {
 		return Principal{}, false
 	}
-	return principalFromCredential(credential), true
+	principal := principalFromCredential(credential)
+	principal.signing = signing
+	return principal, true
 }
 
 func (a *Authenticator) AuthorizeAction(r *http.Request, permission, bucket, key string) (Principal, bool) {
@@ -98,84 +104,122 @@ func (a *Authenticator) AuthorizeAction(r *http.Request, permission, bucket, key
 	return principal, ok && principalAllows(principal, permission, bucket, key)
 }
 
-func (a *Authenticator) AuthorizePostPolicy(ctx context.Context, fields map[string]string, contentLength int64) (Principal, error) {
+// AuthorizePostPolicy verifies the signature and policy of a POST upload from
+// its form fields alone, so that it runs before the file is read. The caller
+// must hold the file to the returned size range.
+func (a *Authenticator) AuthorizePostPolicy(ctx context.Context, fields map[string]string) (postSizeRange, error) {
+	sizes := unboundedPostSize()
 	credentialParts := strings.Split(fields["x-amz-credential"], "/")
 	if fields["x-amz-algorithm"] != "AWS4-HMAC-SHA256" || len(credentialParts) != 5 || credentialParts[3] != "s3" || credentialParts[4] != "aws4_request" {
-		return Principal{}, fmt.Errorf("invalid POST policy credential scope")
+		return sizes, fmt.Errorf("invalid POST policy credential scope")
 	}
 	credential, ok := a.resolveCredential(ctx, credentialParts[0])
 	if !ok {
-		return Principal{}, fmt.Errorf("unknown or disabled access key")
+		return sizes, fmt.Errorf("unknown or disabled access key")
 	}
 	encodedPolicy := fields["policy"]
 	decodedPolicy, err := base64.StdEncoding.DecodeString(encodedPolicy)
 	if err != nil {
-		return Principal{}, fmt.Errorf("decode POST policy: %w", err)
+		return sizes, fmt.Errorf("decode POST policy: %w", err)
 	}
 	var policy postPolicyDocument
 	if err := json.Unmarshal(decodedPolicy, &policy); err != nil {
-		return Principal{}, fmt.Errorf("decode POST policy JSON: %w", err)
+		return sizes, fmt.Errorf("decode POST policy JSON: %w", err)
 	}
 	if policy.Expiration.IsZero() || a.now().UTC().After(policy.Expiration.UTC()) {
-		return Principal{}, fmt.Errorf("POST policy has expired")
+		return sizes, fmt.Errorf("POST policy has expired")
 	}
 	dateStamp := credentialParts[1]
 	region := credentialParts[2]
 	signedAt, err := time.Parse("20060102T150405Z", fields["x-amz-date"])
 	if err != nil || signedAt.Format("20060102") != dateStamp || a.now().UTC().Before(signedAt.Add(-15*time.Minute)) || a.now().UTC().After(policy.Expiration.UTC()) {
-		return Principal{}, fmt.Errorf("invalid POST policy signing date")
+		return sizes, fmt.Errorf("invalid POST policy signing date")
 	}
 	signingKey := deriveSigningKey(credential.SecretKey, dateStamp, region, "s3")
 	expected := hex.EncodeToString(hmacSHA256(signingKey, encodedPolicy))
 	if !hmac.Equal([]byte(strings.ToLower(fields["x-amz-signature"])), []byte(expected)) {
-		return Principal{}, fmt.Errorf("invalid POST policy signature")
+		return sizes, fmt.Errorf("invalid POST policy signature")
 	}
-	if err := validatePostPolicyConditions(policy.Conditions, fields, contentLength); err != nil {
-		return Principal{}, err
+	sizes, err = validatePostPolicyConditions(policy.Conditions, fields)
+	if err != nil {
+		return sizes, err
 	}
 	principal := principalFromCredential(credential)
 	if !principal.Allows("s3:PutObject", fields["bucket"], fields["key"]) {
-		return Principal{}, fmt.Errorf("credential cannot upload this object")
+		return sizes, fmt.Errorf("credential cannot upload this object")
 	}
-	return principal, nil
+	return sizes, nil
 }
 
-func validatePostPolicyConditions(conditions []any, fields map[string]string, contentLength int64) error {
+// validatePostPolicyConditions checks every condition and, following the AWS
+// POST policy rules, requires each submitted form field to be constrained by at
+// least one of them.
+func validatePostPolicyConditions(conditions []any, fields map[string]string) (postSizeRange, error) {
+	sizes := unboundedPostSize()
+	covered := map[string]bool{}
 	for _, raw := range conditions {
 		switch condition := raw.(type) {
 		case map[string]any:
 			for key, expected := range condition {
-				if fields[strings.ToLower(key)] != fmt.Sprint(expected) {
-					return fmt.Errorf("POST policy condition for %s was not met", key)
+				field := strings.ToLower(key)
+				if fields[field] != fmt.Sprint(expected) {
+					return sizes, fmt.Errorf("POST policy condition for %s was not met", key)
 				}
+				covered[field] = true
 			}
 		case []any:
 			if len(condition) < 3 {
-				return fmt.Errorf("invalid POST policy condition")
+				return sizes, fmt.Errorf("invalid POST policy condition")
 			}
 			operator := fmt.Sprint(condition[0])
 			switch operator {
 			case "starts-with", "eq":
 				field := strings.TrimPrefix(strings.ToLower(fmt.Sprint(condition[1])), "$")
 				expected := fmt.Sprint(condition[2])
+				if field == "bucket" && operator != "eq" {
+					return sizes, fmt.Errorf("POST policy bucket condition only supports exact matching")
+				}
 				actual := fields[field]
 				if (operator == "starts-with" && !strings.HasPrefix(actual, expected)) || (operator == "eq" && actual != expected) {
-					return fmt.Errorf("POST policy %s condition for %s was not met", operator, field)
+					return sizes, fmt.Errorf("POST policy %s condition for %s was not met", operator, field)
 				}
+				covered[field] = true
 			case "content-length-range":
 				min, minOK := jsonNumberInt64(condition[1])
 				max, maxOK := jsonNumberInt64(condition[2])
-				if !minOK || !maxOK || contentLength < min || contentLength > max {
-					return fmt.Errorf("POST upload size is outside the policy range")
+				if !minOK || !maxOK || min < 0 || max < min {
+					return sizes, fmt.Errorf("invalid POST policy content-length-range")
 				}
+				sizes.narrow(min, max)
 			default:
-				return fmt.Errorf("unsupported POST policy condition %q", operator)
+				return sizes, fmt.Errorf("unsupported POST policy condition %q", operator)
 			}
 		default:
-			return fmt.Errorf("invalid POST policy condition")
+			return sizes, fmt.Errorf("invalid POST policy condition")
 		}
 	}
-	return nil
+	for _, field := range []string{"bucket", "key"} {
+		if !covered[field] {
+			return sizes, fmt.Errorf("POST policy must include a condition for %s", field)
+		}
+	}
+	var uncovered []string
+	for field := range fields {
+		if !covered[field] && !postPolicyExemptField(field) {
+			uncovered = append(uncovered, field)
+		}
+	}
+	if len(uncovered) > 0 {
+		sort.Strings(uncovered)
+		return sizes, fmt.Errorf("form fields are not covered by the POST policy: %s", strings.Join(uncovered, ", "))
+	}
+	return sizes, nil
+}
+
+// postPolicyExemptField reports the form fields AWS does not require a policy
+// condition for. The file part is not included in the field map.
+func postPolicyExemptField(field string) bool {
+	return field == "x-amz-signature" || field == "file" || field == "policy" || strings.HasPrefix(field, "x-ignore-")
 }
 
 func jsonNumberInt64(value any) (int64, bool) {
@@ -191,14 +235,14 @@ func jsonNumberInt64(value any) (int64, bool) {
 	}
 }
 
-func (a *Authenticator) authorizeHeaderCredential(r *http.Request, credential domain.AccessCredential) bool {
+func (a *Authenticator) authorizeHeaderCredential(r *http.Request, credential domain.AccessCredential) (*signingContext, bool) {
 	parsed, ok := parseAuthorizationHeader(r.Header.Get("Authorization"))
 	if !ok {
-		return false
+		return nil, false
 	}
 	credentialParts := strings.Split(parsed.Credential, "/")
 	if len(credentialParts) != 5 || credentialParts[0] != credential.AccessKey || credentialParts[3] != "s3" || credentialParts[4] != "aws4_request" {
-		return false
+		return nil, false
 	}
 	dateStamp := credentialParts[1]
 	region := credentialParts[2]
@@ -211,15 +255,18 @@ func (a *Authenticator) authorizeHeaderCredential(r *http.Request, credential do
 	}
 	signedAt, err := time.Parse("20060102T150405Z", amzDate)
 	if err != nil || signedAt.Format("20060102") != dateStamp {
-		return false
+		return nil, false
 	}
 	now := a.now().UTC()
 	if now.Before(signedAt.Add(-15*time.Minute)) || now.After(signedAt.Add(15*time.Minute)) {
-		return false
+		return nil, false
+	}
+	if !signedHeadersCoverRequest(r, parsed.SignedHeaders) {
+		return nil, false
 	}
 	canonicalRequest, ok := a.headerCanonicalRequest(r, parsed.SignedHeaders)
 	if !ok {
-		return false
+		return nil, false
 	}
 	scope := strings.Join(credentialParts[1:], "/")
 	stringToSign := strings.Join([]string{
@@ -230,7 +277,10 @@ func (a *Authenticator) authorizeHeaderCredential(r *http.Request, credential do
 	}, "\n")
 	signingKey := deriveSigningKey(credential.SecretKey, dateStamp, region, "s3")
 	expected := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
-	return hmac.Equal([]byte(strings.ToLower(parsed.Signature)), []byte(expected))
+	if !hmac.Equal([]byte(strings.ToLower(parsed.Signature)), []byte(expected)) {
+		return nil, false
+	}
+	return &signingContext{key: signingKey, date: amzDate, scope: scope, signature: expected}, true
 }
 
 func (a *Authenticator) headerCanonicalRequest(r *http.Request, signedHeaders string) (string, bool) {
@@ -311,6 +361,9 @@ func (a *Authenticator) authorizePresignedURL(r *http.Request, resolved domain.A
 	if now.Before(signedAt.Add(-15*time.Minute)) || now.After(signedAt.Add(time.Duration(expires)*time.Second)) {
 		return false
 	}
+	if !signedHeadersCoverRequest(r, signedHeaders) {
+		return false
+	}
 	canonicalRequest, ok := a.presignedCanonicalRequest(r, query, signedHeaders)
 	if !ok {
 		return false
@@ -366,10 +419,16 @@ func principalAllows(principal Principal, permission, bucket, key string) bool {
 	if principal.Role == domain.AccessRoleAdmin {
 		return true
 	}
-	if principal.Role == domain.AccessRoleReadOnly && !strings.HasPrefix(permission, "s3:Get") && permission != "s3:ListBucket" && permission != "s3:ListAllMyBuckets" {
+	if principal.Role == domain.AccessRoleReadOnly && !strings.HasPrefix(permission, "s3:Get") && permission != "s3:ListBucket" && permission != "s3:ListAllMyBuckets" && permission != permissionListUploads {
 		return false
 	}
 	if len(principal.Permissions) > 0 && !matchesAny(principal.Permissions, permission) {
+		return false
+	}
+	// A credential without a permission list is limited by its role only, which
+	// must not silently include the powers over object lock or the removal of
+	// whole buckets.
+	if len(principal.Permissions) == 0 && slices.Contains(explicitPermissions, permission) {
 		return false
 	}
 	if bucket != "" && !matchesAny(defaultPatterns(principal.BucketPatterns), bucket) {
@@ -379,6 +438,39 @@ func principalAllows(principal Principal, permission, bucket, key string) bool {
 		return false
 	}
 	return true
+}
+
+const (
+	permissionBypassGovernance = "s3:BypassGovernanceRetention"
+	permissionPutRetention     = "s3:PutObjectRetention"
+	permissionPutLegalHold     = "s3:PutObjectLegalHold"
+	permissionDeleteBucket     = "s3:DeleteBucket"
+	permissionListUploads      = "s3:ListBucketMultipartUploads"
+)
+
+// explicitPermissions are granted only by a permission list that names them,
+// directly or with a wildcard, and to administrators.
+var explicitPermissions = []string{permissionBypassGovernance, permissionPutRetention, permissionPutLegalHold, permissionDeleteBucket}
+
+// seesBucket reports whether ListBuckets may reveal a bucket to the principal.
+func (p Principal) seesBucket(bucket string) bool {
+	return p.Role == domain.AccessRoleAdmin || matchesAny(defaultPatterns(p.BucketPatterns), bucket)
+}
+
+// coversPrefix reports whether every key starting with prefix is within the
+// principal's prefix patterns, so that listing it reveals nothing else. Only
+// "*" and literal "stem*" patterns can prove that; others deny the listing.
+func (p Principal) coversPrefix(prefix string) bool {
+	if p.Role == domain.AccessRoleAdmin {
+		return true
+	}
+	for _, pattern := range defaultPatterns(p.PrefixPatterns) {
+		stem, wildcard := strings.CutSuffix(pattern, "*")
+		if pattern == "*" || (wildcard && !strings.ContainsAny(stem, `*?[\`) && strings.HasPrefix(prefix, stem)) {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultPatterns(patterns []string) []string {
@@ -430,6 +522,49 @@ func cloneQueryWithoutSignature(query url.Values) url.Values {
 		}
 	}
 	return cloned
+}
+
+// payloadHashHeader is the only x-amz-* header accepted without being listed in
+// SignedHeaders. With header authentication its value is the payload hash line
+// of the canonical request, so the signature already covers it. Presigned
+// requests are signed as UNSIGNED-PAYLOAD and the gateway never reads it.
+const payloadHashHeader = "x-amz-content-sha256"
+
+// ignoredAmzHeaders are x-amz-* headers that edge proxies add on their own and
+// that the gateway never reads, so they neither need to be signed nor change
+// what an operation does. Keep this list minimal: never add headers that
+// affect behavior (copy-source, metadata-directive, tagging, x-amz-meta-*,
+// object-lock-*, bypass-governance-retention, acl, security-token).
+var ignoredAmzHeaders = map[string]bool{
+	"x-amz-cf-id": true, // CloudFront request id
+}
+
+// signedHeadersCoverRequest reports whether host is signed and every x-amz-*
+// header on the request is signed. These headers change what an operation does,
+// so whoever holds a signed request must not be able to add them.
+func signedHeadersCoverRequest(r *http.Request, signedHeaders string) bool {
+	signed := map[string]bool{}
+	for _, name := range strings.Split(signedHeaders, ";") {
+		signed[name] = true
+	}
+	if !signed["host"] {
+		return false
+	}
+	for name := range r.Header {
+		lower := strings.ToLower(name)
+		if !strings.HasPrefix(lower, "x-amz-") || ignoredAmzHeaders[lower] {
+			continue
+		}
+		// Handlers read only the first value while the signature covers all
+		// of them, so a repeated header could hide a different effective value.
+		if len(r.Header[name]) > 1 {
+			return false
+		}
+		if lower != payloadHashHeader && !signed[lower] {
+			return false
+		}
+	}
+	return true
 }
 
 func canonicalHeadersForSignedList(r *http.Request, signedHeaders string) (string, bool) {

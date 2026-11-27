@@ -42,7 +42,7 @@ func (h *Handler) getBucketNotification(w http.ResponseWriter, r *http.Request, 
 	}
 	notifications, err := h.svc.Store.ListBucketNotifications(r.Context(), bucket)
 	if err != nil {
-		writeS3Error(w, http.StatusInternalServerError, "InternalError", err.Error())
+		h.writeObjectError(w, err)
 		return
 	}
 	byID := map[string]*notificationTargetXML{}
@@ -124,7 +124,7 @@ func (h *Handler) putBucketNotification(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	if err := h.svc.Store.ReplaceBucketNotifications(r.Context(), bucket, notifications); err != nil {
-		writeS3Error(w, http.StatusInternalServerError, "InternalError", err.Error())
+		h.writeObjectError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

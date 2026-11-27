@@ -297,7 +297,7 @@ func (s *Service) runWASMPluginJob(ctx context.Context, job domain.WASMPluginJob
 		JobID: job.ID,
 		Object: domain.WASMPluginObject{
 			Bucket: object.Bucket, Key: object.Key, Size: object.Size, ContentType: object.ContentType,
-			ETag: object.ETag, ChecksumSHA256: object.ChecksumSHA256, Metadata: object.Metadata, Tags: object.Tags,
+			ETag: object.ClientETag(), ChecksumSHA256: object.ChecksumSHA256, Metadata: object.Metadata, Tags: object.Tags,
 		},
 		Config:       plugin.Config,
 		Capabilities: domain.WASMPluginCapabilities{Operations: plugin.OperationPolicy},
@@ -341,24 +341,8 @@ func (s *Service) applyWASMPluginResult(ctx context.Context, plugin domain.WASMP
 	if err := wasmplugin.ValidateOperations(plugin, domain.WASMPluginObject{Bucket: source.Bucket, Key: source.Key}, execution.Result.Operations); err != nil {
 		return fmt.Errorf("validate plugin operations: %w", err)
 	}
-	current, err := s.Store.GetObject(ctx, source.Bucket, source.Key)
-	if err != nil {
-		return fmt.Errorf("reload source object: %w", err)
-	}
-	if (source.ChecksumSHA256 != "" && current.ChecksumSHA256 != source.ChecksumSHA256) || !current.UpdatedAt.Equal(source.UpdatedAt) {
-		return errWASMSourceSuperseded
-	}
-	_ = s.Store.HydrateObjectAttributes(ctx, &current)
-	if err := s.Store.ReplaceObjectEmbeddings(ctx, current, plugin.ID, execution.Result.Embeddings); err != nil {
-		if errors.Is(err, store.ErrObjectGenerationSuperseded) {
-			return errWASMSourceSuperseded
-		}
-		return fmt.Errorf("store plugin embeddings: %w", err)
-	}
-	current.Metadata = mergeStringMaps(current.Metadata, execution.Result.Metadata)
-	current.Tags = mergeStringMaps(current.Tags, execution.Result.Tags)
-	if err := s.Store.PutObjectAttributes(ctx, current); err != nil {
-		return fmt.Errorf("store plugin metadata: %w", err)
+	if err := s.applyWASMPluginAttributes(ctx, plugin, source, execution); err != nil {
+		return err
 	}
 	for _, derived := range execution.Result.DerivedObjects {
 		derivedKey := strings.TrimLeft(strings.TrimSpace(derived.Key), "/")
@@ -410,9 +394,53 @@ func (s *Service) applyWASMPluginResult(ctx context.Context, plugin domain.WASMP
 	return nil
 }
 
+// applyWASMPluginAttributes stores the embeddings, metadata and tags that a
+// plugin produced for exactly the source generation.
+func (s *Service) applyWASMPluginAttributes(ctx context.Context, plugin domain.WASMPlugin, source domain.ObjectRecord, execution *wasmplugin.Execution) error {
+	// Attributes include the lock state, so this must not race with retention
+	// or legal hold changes.
+	unlock, err := s.keyLocks.lock(ctx, source.Bucket, source.Key)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	current, err := s.Store.GetObject(ctx, source.Bucket, source.Key)
+	if err != nil {
+		return fmt.Errorf("reload source object: %w", err)
+	}
+	if (source.ChecksumSHA256 != "" && current.ChecksumSHA256 != source.ChecksumSHA256) || !current.UpdatedAt.Equal(source.UpdatedAt) {
+		return errWASMSourceSuperseded
+	}
+	if err := s.Store.HydrateObjectAttributes(ctx, &current); err != nil {
+		return fmt.Errorf("load source attributes: %w", err)
+	}
+	if err := s.Store.ReplaceObjectEmbeddings(ctx, current, plugin.ID, execution.Result.Embeddings); err != nil {
+		if errors.Is(err, store.ErrObjectGenerationSuperseded) {
+			return errWASMSourceSuperseded
+		}
+		return fmt.Errorf("store plugin embeddings: %w", err)
+	}
+	current.Metadata = mergeStringMaps(current.Metadata, execution.Result.Metadata)
+	current.Tags = mergeStringMaps(current.Tags, execution.Result.Tags)
+	if err := s.Store.PutCurrentObjectAttributes(ctx, current); err != nil {
+		if errors.Is(err, store.ErrGenerationConflict) {
+			return errWASMSourceSuperseded
+		}
+		return fmt.Errorf("store plugin metadata: %w", err)
+	}
+	return nil
+}
+
 func (s *Service) applyWASMPluginOperation(ctx context.Context, operation domain.WASMPluginOperation) error {
 	switch operation.Type {
 	case domain.WASMPluginOperationMetadataPatch, domain.WASMPluginOperationTagsPatch:
+		// Attributes include the lock state, so patching them must not race
+		// with retention or legal hold changes.
+		unlock, err := s.keyLocks.lock(ctx, operation.Bucket, operation.Key)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		object, err := s.Store.GetObject(ctx, operation.Bucket, operation.Key)
 		if err != nil {
 			return err
@@ -425,7 +453,7 @@ func (s *Service) applyWASMPluginOperation(ctx context.Context, operation domain
 		} else {
 			object.Tags = patchStringMap(object.Tags, operation.Tags, operation.RemoveTags)
 		}
-		return s.Store.PutObjectAttributes(ctx, object)
+		return s.Store.PutCurrentObjectAttributes(ctx, object)
 	case domain.WASMPluginOperationObjectCopy:
 		targetBucket, err := s.Store.GetBucket(ctx, operation.Bucket)
 		if err != nil {
@@ -434,7 +462,9 @@ func (s *Service) applyWASMPluginOperation(ctx context.Context, operation domain
 		if !targetBucket.VersioningEnabled {
 			existing, existingErr := s.Store.GetObject(ctx, operation.Bucket, operation.Key)
 			if existingErr == nil {
-				_ = s.Store.HydrateObjectAttributes(ctx, &existing)
+				if err := s.Store.HydrateObjectAttributes(ctx, &existing); err != nil {
+					return fmt.Errorf("load copy target lock state: %w", err)
+				}
 				if err := validateObjectDeletion(existing, DeleteObjectOptions{}); err != nil {
 					return fmt.Errorf("copy target is protected: %w", err)
 				}

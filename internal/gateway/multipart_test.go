@@ -42,6 +42,8 @@ func TestMultipartUploadRoundTrip(t *testing.T) {
 		}
 	})
 
+	// This round trip uses tiny parts; the 5 MiB minimum has its own test.
+	svc.MinMultipartPartBytes = 1
 	handler := NewHandler(svc)
 	req := httptest.NewRequest(http.MethodPost, "/images/big.txt?uploads", nil)
 	addAuth(req)
@@ -61,7 +63,7 @@ func TestMultipartUploadRoundTrip(t *testing.T) {
 	uploadPart(t, handler, created.UploadID, 1, "hello")
 	uploadPart(t, handler, created.UploadID, 2, "world")
 
-	completeBody := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber></Part><Part><PartNumber>2</PartNumber></Part></CompleteMultipartUpload>`
+	completeBody := completeXML(partXML(1, md5ETag("hello")), partXML(2, md5ETag("world")))
 	req = httptest.NewRequest(http.MethodPost, "/images/big.txt?uploadId="+created.UploadID, strings.NewReader(completeBody))
 	addAuth(req)
 	res = httptest.NewRecorder()
@@ -139,7 +141,7 @@ func TestOversizedMultipartRetryPreservesPreviousPart(t *testing.T) {
 		t.Fatalf("oversized retry status=%d body=%s", oversizedResponse.Code, oversizedResponse.Body.String())
 	}
 
-	complete := httptest.NewRequest(http.MethodPost, "/images/preserved.txt?uploadId="+created.UploadID, strings.NewReader(`<CompleteMultipartUpload><Part><PartNumber>1</PartNumber></Part></CompleteMultipartUpload>`))
+	complete := httptest.NewRequest(http.MethodPost, "/images/preserved.txt?uploadId="+created.UploadID, strings.NewReader(completeXML(partXML(1, md5ETag("1234")))))
 	addAuth(complete)
 	completeResponse := httptest.NewRecorder()
 	handler.ServeHTTP(completeResponse, complete)

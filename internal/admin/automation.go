@@ -42,7 +42,7 @@ func (h *Handler) applyDeclarativeConfig(w http.ResponseWriter, r *http.Request)
 		}
 		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
 		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
-		if err := h.svc.Store.UpsertBucket(r.Context(), bucket); err != nil {
+		if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
 			writeProblem(w, http.StatusBadRequest, "bucket-apply-failed", err.Error())
 			return
 		}
@@ -82,6 +82,7 @@ func (h *Handler) openapi(w http.ResponseWriter, r *http.Request) {
 		"/admin/api/embeddings/capabilities":        {"get"},
 		"/admin/api/embeddings/search":              {"post"},
 		"/admin/api/buckets":                        {"get", "post"},
+		"/admin/api/buckets/{name}":                 {"delete"},
 		"/admin/api/hooks":                          {"get", "post"},
 		"/admin/api/objects":                        {"get", "delete"},
 		"/admin/api/migrations":                     {"get", "post"},

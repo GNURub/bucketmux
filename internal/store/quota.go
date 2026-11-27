@@ -40,10 +40,10 @@ func (s *Store) ReserveProviderCapacity(ctx context.Context, reservation domain.
 	result, err := tx.ExecContext(ctx, s.rebind(`
 UPDATE provider_accounts SET reserved_bytes = reserved_bytes + ?, monthly_period = ?, updated_at = ?
 WHERE id = ? AND enabled = 1
-  AND (availability_status = '' OR (availability_status IN ('throttled', 'unavailable') AND unavailable_until <> '' AND unavailable_until <= ?))
+  AND (availability_status = '' OR (availability_status IN ('throttled', 'unavailable', 'credentials') AND unavailable_until <> '' AND unavailable_until <= ?))
   AND (capacity_bytes <= 0 OR used_bytes + reserved_bytes + ? <= CASE WHEN capacity_bytes > ? THEN capacity_bytes - ? ELSE 0 END)
   AND (remote_capacity_bytes <= 0 OR remote_used_bytes + reserved_bytes + ? <= CASE WHEN remote_capacity_bytes > ? THEN remote_capacity_bytes - ? ELSE 0 END)
-  AND (? <= 0 OR monthly_uploaded_bytes + reserved_bytes + ? <= ?)
+  AND (CAST(? AS BIGINT) <= 0 OR monthly_uploaded_bytes + reserved_bytes + ? <= ?)
 `), reservation.Bytes, period, now, reservation.ProviderAccountID, now,
 		reservation.Bytes, marginBytes, marginBytes,
 		reservation.Bytes, marginBytes, marginBytes,
@@ -68,6 +68,12 @@ WHERE id = ? AND enabled = 1
 }
 
 func (s *Store) CommitProviderReservation(ctx context.Context, reservationID string, actualBytes int64) error {
+	return s.CommitProviderReservationForBlob(ctx, reservationID, actualBytes, "")
+}
+
+// CommitProviderReservationForBlob also records the accounted bytes on the write
+// intent, so that reclaiming an unindexed blob releases them.
+func (s *Store) CommitProviderReservationForBlob(ctx context.Context, reservationID string, actualBytes int64, intentID string) error {
 	if actualBytes < 0 {
 		return fmt.Errorf("actual bytes cannot be negative")
 	}
@@ -101,6 +107,11 @@ WHERE id = (SELECT provider_account_id FROM provider_reservations WHERE id = ?)
 	}
 	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM provider_reservations WHERE id = ?`), reservationID); err != nil {
 		return err
+	}
+	if intentID != "" {
+		if err := s.txExpectOne(ctx, tx, ErrBlobIntentLost, `UPDATE blob_cleanups SET size = ? WHERE id = ? AND status = ?`, actualBytes, intentID, domain.BlobCleanupIntent); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

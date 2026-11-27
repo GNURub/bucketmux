@@ -25,11 +25,7 @@ func main() {
 		return
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "admin" {
-		if err := runAdminCLI(context.Background(), os.Args[2:], os.Stdout); err != nil {
-			logger.Error("admin command failed", "error", err)
-			os.Exit(1)
-		}
-		return
+		os.Exit(adminMain(context.Background(), os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	configPath := os.Getenv("CONFIG_PATH")
 	cfg, err := config.Load(configPath)

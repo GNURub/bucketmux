@@ -19,6 +19,7 @@ import (
 
 	"github.com/gnurub/bucketmux/internal/app"
 	"github.com/gnurub/bucketmux/internal/domain"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 type Handler struct {
@@ -110,6 +111,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/providers/") && strings.HasSuffix(path, "/quota/reconcile"):
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/providers/"), "/quota/reconcile")
 		h.reconcileProviderQuota(w, r, id)
+	case strings.HasPrefix(path, "/api/providers/") && strings.HasSuffix(path, "/cleanups/abandon"):
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/providers/"), "/cleanups/abandon")
+		h.abandonProviderCleanups(w, r, id)
 	case strings.HasPrefix(path, "/api/providers/"):
 		h.providerByID(w, r, strings.TrimPrefix(path, "/api/providers/"))
 	case path == "/api/inventory-jobs":
@@ -144,6 +148,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.hookDeliveries(w, r)
 	case path == "/api/buckets":
 		h.buckets(w, r)
+	case strings.HasPrefix(path, "/api/buckets/"):
+		h.bucketByName(w, r, strings.TrimPrefix(path, "/api/buckets/"))
 	case path == "/api/usage":
 		h.usage(w, r)
 	case path == "/api/provider-health":
@@ -364,7 +370,7 @@ func (h *Handler) uploadObjectFromForm(w http.ResponseWriter, r *http.Request) {
 			"bucket":            object.Bucket,
 			"key":               object.Key,
 			"size":              object.Size,
-			"etag":              object.ETag,
+			"etag":              object.ClientETag(),
 			"providerAccountId": object.ProviderAccountID,
 		})
 		return
@@ -447,6 +453,14 @@ func (h *Handler) createProviderFromForm(w http.ResponseWriter, r *http.Request)
 
 func (h *Handler) deleteProviderFromForm(w http.ResponseWriter, r *http.Request, id string) {
 	if err := h.svc.Store.DeleteProvider(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrProviderInUse) {
+			if wantsJSON(r) {
+				writeProblem(w, http.StatusConflict, "provider-in-use", err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusConflict)
+		}
 		h.index(w, r, "Could not delete provider: "+err.Error())
 		return
 	}
@@ -505,7 +519,7 @@ func (h *Handler) createBucketFromForm(w http.ResponseWriter, r *http.Request) {
 		h.index(w, r, "Bucket name is required")
 		return
 	}
-	if err := h.svc.Store.UpsertBucket(r.Context(), bucket); err != nil {
+	if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
 		h.index(w, r, "Could not save bucket: "+err.Error())
 		return
 	}
@@ -552,11 +566,44 @@ func (h *Handler) providerByID(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 	if err := h.svc.Store.DeleteProvider(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrProviderInUse) {
+			writeProblem(w, http.StatusConflict, "provider-in-use", err.Error())
+			return
+		}
 		writeProblem(w, http.StatusInternalServerError, "provider-delete-failed", err.Error())
 		return
 	}
 	h.svc.RecordAuditEvent(r.Context(), domain.AuditEvent{Actor: app.AuditActorFromRequest(r), Action: domain.AuditActionProviderDeleted, TargetID: id})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) abandonProviderCleanups(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
+		return
+	}
+	var req struct {
+		Confirm string `json:"confirm"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeProblem(w, http.StatusBadRequest, "invalid-json", err.Error())
+		return
+	}
+	if req.Confirm != app.AbandonCleanupsConfirmationPhrase {
+		writeProblem(w, http.StatusBadRequest, "invalid-confirmation", fmt.Sprintf("confirmation must exactly match %q", app.AbandonCleanupsConfirmationPhrase))
+		return
+	}
+	report, err := h.svc.AbandonProviderCleanups(r.Context(), id, app.AuditActorFromRequest(r))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeProblem(w, http.StatusNotFound, "provider-not-found", "provider not found")
+	case errors.Is(err, store.ErrProviderInUse):
+		writeProblem(w, http.StatusConflict, "provider-in-use", err.Error())
+	case err != nil:
+		writeProblem(w, http.StatusInternalServerError, "abandon-cleanups-failed", err.Error())
+	default:
+		writeJSON(w, http.StatusOK, report)
+	}
 }
 
 func (h *Handler) testProvider(w http.ResponseWriter, r *http.Request, id string) {
@@ -1044,6 +1091,10 @@ func (h *Handler) listAdminObjects(w http.ResponseWriter, r *http.Request) {
 	}
 	objects, err := h.svc.ListObjectsAfter(r.Context(), bucket, prefix, startAfter, limit)
 	if err != nil {
+		if errors.Is(err, app.ErrNoSuchBucket) {
+			writeProblem(w, http.StatusNotFound, "no-such-bucket", err.Error())
+			return
+		}
 		writeProblem(w, http.StatusBadRequest, "object-list-failed", err.Error())
 		return
 	}
@@ -1159,13 +1210,38 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 		}
 		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
 		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
-		if err := h.svc.Store.UpsertBucket(r.Context(), bucket); err != nil {
-			writeProblem(w, http.StatusInternalServerError, "bucket-upsert-failed", err.Error())
+		if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, app.ErrInvalidBucketState) {
+				status = http.StatusBadRequest
+			}
+			writeProblem(w, status, "bucket-upsert-failed", err.Error())
 			return
 		}
 		writeJSON(w, http.StatusCreated, bucket)
 	default:
 		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
+	}
+}
+
+// bucketByName deletes an empty bucket. It cannot destroy data, so no
+// confirmation phrase is required.
+func (h *Handler) bucketByName(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodDelete {
+		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
+		return
+	}
+	err := h.svc.DeleteBucket(r.Context(), name)
+	switch {
+	case errors.Is(err, store.ErrNoSuchBucket):
+		writeProblem(w, http.StatusNotFound, "bucket-not-found", "bucket not found")
+	case errors.Is(err, store.ErrBucketNotEmpty):
+		writeProblem(w, http.StatusConflict, "bucket-not-empty", "bucket is not empty: remove its objects, versions, delete markers, trash entries and multipart uploads, and wait for its jobs")
+	case err != nil:
+		writeProblem(w, http.StatusInternalServerError, "bucket-delete-failed", err.Error())
+	default:
+		h.svc.RecordAuditEvent(r.Context(), domain.AuditEvent{Actor: app.AuditActorFromRequest(r), Action: domain.AuditActionBucketDeleted, Bucket: name})
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
@@ -1314,7 +1390,7 @@ func objectResponseFromDomain(obj domain.ObjectRecord) objectResponse {
 		RemoteKey:         obj.RemoteKey,
 		Size:              obj.Size,
 		ContentType:       obj.ContentType,
-		ETag:              obj.ETag,
+		ETag:              obj.ClientETag(),
 		ReplicaStatus:     obj.ReplicaStatus,
 		CreatedAt:         obj.CreatedAt.Format(time.RFC3339),
 		UpdatedAt:         obj.UpdatedAt.Format(time.RFC3339),
@@ -2158,7 +2234,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
               <label class="provider-field" data-provider-field="secret-key"><span id="provider-secret-label">Secret key</span> <span class="hint">leave empty when updating to preserve it</span><input id="provider-secret-key" name="secret_key" type="password" autocomplete="new-password" placeholder="Enter credential"></label>
               <label class="provider-field" data-provider-field="local-path">Local path<input id="provider-local-path" name="settings_path" placeholder="./data/local-provider"></label>
               <label class="provider-field" data-provider-field="cloud-name">Cloud name<input id="provider-cloud-name" name="settings_cloud_name" placeholder="my-cloud"></label>
-              <label class="provider-field" data-provider-field="vercel-access">Blob access<select id="provider-vercel-access" name="settings_vercel_access"><option value="public">public</option><option value="private">private</option></select></label>
+              <label class="provider-field" data-provider-field="vercel-access">Blob access<select id="provider-vercel-access" name="settings_vercel_access"><option value="private">private</option><option value="public">public</option></select></label>
               <label class="provider-field" data-provider-field="vercel-store">Store ID <span class="hint">optional when included in the token</span><input id="provider-vercel-store" name="settings_vercel_store_id" placeholder="store-id"></label>
 
               <details class="provider-advanced">
@@ -2463,7 +2539,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         wasabi: { name: 'Wasabi', summary: 'Use Wasabi access credentials and the bucket region.', kind: 's3-compatible', id: 'wasabi', bucket: 'images', region: 'us-east-1', endpointTemplate: 'https://s3.{region}.wasabisys.com', icon: providerIconBase + 'wasabi/default.svg', mark: 'W', fields: ['endpoint', 'region', 'access-key', 'secret-key'] },
         minio: { name: 'MinIO', summary: 'Point BucketMux at your self-hosted MinIO API endpoint.', kind: 's3-compatible', id: 'minio', bucket: 'images', region: 'us-east-1', endpoint: 'http://localhost:9000', icon: providerIconBase + 'minio/default.svg', mark: 'M', fields: ['endpoint', 'region', 'access-key', 'secret-key'] },
         cloudinary: { name: 'Cloudinary', summary: 'Enter the cloud name, API key, and API secret.', kind: 'cloudinary', id: 'cloudinary', bucket: 'media', region: 'auto', icon: providerIconBase + 'cloudinary/default.svg', mark: 'C', accessLabel: 'API key', secretLabel: 'API secret', fields: ['access-key', 'secret-key', 'cloud-name'] },
-        vercel: { name: 'Vercel Blob', summary: 'A read-write token is enough; the store ID is normally detected.', kind: 'vercel-blob', id: 'vercel-blob', bucket: 'blob', region: 'auto', icon: providerIconBase + 'vercel/mono.svg', mark: '▲', secretLabel: 'Read-write token', fields: ['secret-key', 'vercel-access', 'vercel-store'] },
+        vercel: { name: 'Vercel Blob', summary: 'A read-write token is enough; the store ID is normally detected. Access must match the Blob store.', kind: 'vercel-blob', id: 'vercel-blob', bucket: 'blob', region: 'auto', icon: providerIconBase + 'vercel/mono.svg', mark: '▲', secretLabel: 'Read-write token', fields: ['secret-key', 'vercel-access', 'vercel-store'] },
         local: { name: 'Local disk', summary: 'Store objects on a filesystem path available to this instance.', kind: 'local', id: 'local-disk', bucket: 'images', region: 'auto', localPath: './data/local-provider', mark: 'LD', fields: ['local-path'] },
         custom: { name: 'Custom S3-compatible', summary: 'Configure any path-style S3-compatible endpoint.', kind: 's3-compatible', id: 'custom-s3', bucket: 'images', region: 'auto', endpoint: '', endpointPlaceholder: 'https://s3.example.com', mark: 'S3', fields: ['endpoint', 'region', 'access-key', 'secret-key'] }
       };
@@ -2509,7 +2585,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
           providerCloudName.value = '';
           providerCloudName.required = preset.fields.includes('cloud-name');
         }
-        if (providerVercelAccess) providerVercelAccess.value = 'public';
+        if (providerVercelAccess) providerVercelAccess.value = 'private';
         if (providerAccessLabel) providerAccessLabel.textContent = preset.accessLabel || 'Access key';
         if (providerSecretLabel) providerSecretLabel.textContent = preset.secretLabel || 'Secret key';
         if (selectedProviderName) selectedProviderName.textContent = preset.name;

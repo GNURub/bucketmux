@@ -130,6 +130,12 @@ providers:
   #   capacity_bytes: 10737418240
   #   priority: 10
   #   enabled: true
+  #   settings:
+  #     # Optional. Larger objects are uploaded in equally sized parts.
+  #     multipart_threshold_bytes: "104857600"
+  #     multipart_part_size_bytes: "16777216"
+  #     request_timeout_seconds: "60"
+  #     stall_timeout_seconds: "120"
 
   # Additional tested S3-compatible presets use the same deep adapter:
   # IDrive e2:        https://s3.REGION.idrivee2.com
@@ -182,8 +188,8 @@ providers:
   #   priority: 50
   #   enabled: true
   #   settings:
-  #     # public or private. Defaults to public.
-  #     access: "public"
+  #     # private (default) or public. Must match the access of the Blob store.
+  #     access: "private"
   #     # Optional if the token contains the store id.
   #     store_id: "STOREID"
   #     # Optional cache-control max age in seconds for uploads.
@@ -201,3 +207,5 @@ providers:
   #   enabled: true
   #   settings:
   #     cloud_name: "CLOUD_NAME"
+  #     # upload (default) or authenticated (signed delivery URLs only).
+  #     delivery_type: "upload"

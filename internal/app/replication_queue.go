@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gnurub/bucketmux/internal/domain"
 	"github.com/gnurub/bucketmux/internal/provider"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 const (
@@ -23,16 +25,6 @@ const (
 const replicationWorkerInterval = 2 * time.Second
 const replicationHeartbeatInterval = 30 * time.Second
 const replicationWorkStaleAfter = 15 * time.Minute
-
-func (s *Service) enqueueObjectReplicas(ctx context.Context, primary domain.ObjectRecord, targets []string) error {
-	for _, providerID := range targets {
-		if err := s.Store.UpsertObjectReplica(ctx, domain.ObjectReplica{Bucket: primary.Bucket, Key: primary.Key, ProviderAccountID: providerID, Size: primary.Size, ChecksumSHA256: primary.ChecksumSHA256, Status: replicaStatusPending, MaxAttempts: 5}); err != nil {
-			return err
-		}
-	}
-	signalWorker(s.replicationWake)
-	return nil
-}
 
 func (s *Service) StartReplicationWorker(ctx context.Context) {
 	s.runDurableWorker(ctx, durableWorker{
@@ -62,10 +54,23 @@ func (s *Service) StartReplicationWorker(ctx context.Context) {
 	})
 }
 
+// RunObjectReplication copies the current generation to providerID. Work for a
+// generation that is replaced or deleted meanwhile is discarded.
 func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, providerID string) error {
 	obj, err := s.Store.GetObject(ctx, bucket, key)
+	if errors.Is(err, store.ErrNotFound) {
+		return s.removeObjectReplica(ctx, bucket, key, providerID)
+	}
 	if err != nil {
-		if err := s.Store.UpsertObjectReplica(ctx, domain.ObjectReplica{Bucket: bucket, Key: key, ProviderAccountID: providerID, Status: replicaStatusFailed, Error: "source object not found", Attempts: 1, MaxAttempts: 1}); err != nil {
+		return err
+	}
+	row, found, err := s.objectReplica(ctx, obj, providerID)
+	if err != nil || !found {
+		return err
+	}
+	if providerID == obj.ProviderAccountID {
+		// The primary already is on this provider.
+		if err := s.removeObjectReplica(ctx, bucket, key, providerID); err != nil {
 			return err
 		}
 		return s.refreshObjectReplicaStatus(ctx, bucket, key)
@@ -89,51 +94,81 @@ func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, provide
 	if !reserved {
 		return s.failObjectReplica(ctx, obj, providerID, &provider.Error{Op: "reserve replica capacity", Kind: provider.FailureQuota, Err: fmt.Errorf("provider has insufficient quota")})
 	}
-	body, _, err := s.GetObject(ctx, obj.Bucket, obj.Key)
+	// The source is exactly this generation: a later one must not be copied
+	// under its name.
+	primary, err := s.Store.GetProvider(ctx, obj.ProviderAccountID)
+	var body io.ReadCloser
+	if err == nil {
+		var source ObjectContent
+		source, err = s.readCurrentObject(ctx, obj, primary, nil)
+		body = source.Body
+	}
 	if err != nil {
-		_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+		s.releaseReservation(ctx, reservation.ID)
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
 	defer func() { _ = body.Close() }()
-	stored, err := s.putOnProvider(ctx, account, domain.PutObjectInput{Bucket: obj.Bucket, Key: obj.Key, Size: obj.Size, ContentType: obj.ContentType, ChecksumSHA256: obj.ChecksumSHA256}, body)
+	input := domain.PutObjectInput{Bucket: obj.Bucket, Key: obj.Key, Size: obj.Size, ContentType: obj.ContentType, ChecksumSHA256: obj.ChecksumSHA256}
+	stored, intentID, err := s.writeBlob(ctx, account, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+		return s.putOnProvider(ctx, account, attempt, body)
+	})
 	if err != nil {
-		_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+		s.releaseReservation(ctx, reservation.ID)
 		s.recordProviderWriteFailure(ctx, account, err)
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
+	// Reclaims the copy unless it ends up recorded as a replica.
+	defer s.discardBlob(ctx, intentID)
 	if stored.ChecksumSHA256 == "" {
 		stored.ChecksumSHA256 = obj.ChecksumSHA256
 	}
 	decrypted, adapter, err := s.providerForReplica(ctx, account)
 	if err != nil {
-		_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+		s.releaseReservation(ctx, reservation.ID)
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
 	replicaRecord := domain.ObjectRecord{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: providerID, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: stored.ChecksumSHA256}
 	if verifyErr := verifyReplica(ctx, adapter, decrypted, replicaRecord, obj.Size, obj.ChecksumSHA256); verifyErr != nil {
-		_ = adapter.Delete(ctx, decrypted, replicaRecord)
-		_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+		s.releaseReservation(ctx, reservation.ID)
 		return s.failObjectReplica(ctx, obj, providerID, verifyErr)
 	}
-	if err := s.Store.CommitProviderReservation(ctx, reservation.ID, stored.Size); err != nil {
-		_ = s.Store.ReleaseProviderReservation(ctx, reservation.ID)
+	if err := s.Store.CommitProviderReservationForBlob(ctx, reservation.ID, stored.Size, intentID); err != nil {
+		s.releaseReservation(ctx, reservation.ID)
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
-	attempts := 1
-	maxAttempts := 5
-	if replicas, listErr := s.Store.ListObjectReplicas(ctx, obj.Bucket, obj.Key); listErr == nil {
-		for _, current := range replicas {
-			if current.ProviderAccountID == providerID {
-				attempts = max(current.Attempts, 1)
-				maxAttempts = max(current.MaxAttempts, 1)
-				break
-			}
+	cleanups, err := s.Store.CommitObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: providerID, Generation: obj.Generation, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: stored.ChecksumSHA256, Status: replicaStatusSucceeded, Attempts: max(row.Attempts, 1), MaxAttempts: max(row.MaxAttempts, 1)}, true, intentID)
+	if errors.Is(err, store.ErrGenerationConflict) {
+		// Superseded: the new state has its own replica rows.
+		return s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
+	}
+	if err != nil {
+		return s.failObjectReplica(ctx, obj, providerID, err)
+	}
+	s.runBlobCleanups(ctx, cleanups)
+	return s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
+}
+
+// objectReplica returns the replica row of the current generation of obj.
+func (s *Service) objectReplica(ctx context.Context, obj domain.ObjectRecord, providerID string) (domain.ObjectReplica, bool, error) {
+	replicas, err := s.Store.ListObjectReplicas(ctx, obj.Bucket, obj.Key)
+	if err != nil {
+		return domain.ObjectReplica{}, false, err
+	}
+	for _, replica := range replicas {
+		if replica.ProviderAccountID == providerID && replica.Generation == obj.Generation {
+			return replica, true, nil
 		}
 	}
-	if err := s.Store.UpsertObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: providerID, RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size, ETag: stored.ETag, ChecksumSHA256: stored.ChecksumSHA256, Status: replicaStatusSucceeded, Attempts: attempts, MaxAttempts: maxAttempts}); err != nil {
+	return domain.ObjectReplica{}, false, nil
+}
+
+func (s *Service) removeObjectReplica(ctx context.Context, bucket, key, providerID string) error {
+	cleanups, err := s.Store.RemoveObjectReplica(ctx, bucket, key, providerID)
+	if err != nil {
 		return err
 	}
-	return s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
+	s.runBlobCleanups(ctx, cleanups)
+	return nil
 }
 
 func verifyReplica(ctx context.Context, adapter provider.Adapter, account domain.ProviderAccount, replica domain.ObjectRecord, expectedSize int64, expectedChecksum string) error {
@@ -171,14 +206,9 @@ func verifyReplica(ctx context.Context, adapter provider.Adapter, account domain
 }
 
 func (s *Service) failObjectReplica(ctx context.Context, obj domain.ObjectRecord, providerID string, cause error) error {
-	replica := domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: providerID, Size: obj.Size, ChecksumSHA256: obj.ChecksumSHA256, MaxAttempts: 5}
-	if replicas, err := s.Store.ListObjectReplicas(ctx, obj.Bucket, obj.Key); err == nil {
-		for _, current := range replicas {
-			if current.ProviderAccountID == providerID {
-				replica = current
-				break
-			}
-		}
+	replica, found, err := s.objectReplica(ctx, obj, providerID)
+	if err != nil || !found {
+		return cause
 	}
 	if replica.Attempts == 0 {
 		replica.Attempts = 1
@@ -193,22 +223,36 @@ func (s *Service) failObjectReplica(ctx context.Context, obj domain.ObjectRecord
 		replica.NextAttemptAt = time.Now().UTC().Add(delay)
 	} else {
 		replica.Status = replicaStatusFailed
-		s.raiseAlert(ctx, domain.Alert{DedupeKey: "replica:" + obj.Bucket + ":" + obj.Key + ":" + providerID, Type: domain.AlertTypeReplicaFailed, Severity: domain.AlertSeverityCritical, ProviderAccountID: providerID, Bucket: obj.Bucket, Key: obj.Key, Message: cause.Error()})
 	}
-	_ = s.Store.UpsertObjectReplica(ctx, replica)
-	_ = s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
+	s.recordReplicaFailure(ctx, replica, cause)
 	return cause
 }
 
 func (s *Service) failObjectReplicaPermanently(ctx context.Context, obj domain.ObjectRecord, providerID string, cause error) error {
-	_ = s.Store.UpsertObjectReplica(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: providerID, Size: obj.Size, ChecksumSHA256: obj.ChecksumSHA256, Status: replicaStatusFailed, Error: cause.Error(), Attempts: 1, MaxAttempts: 1})
-	s.raiseAlert(ctx, domain.Alert{DedupeKey: "replica:" + obj.Bucket + ":" + obj.Key + ":" + providerID, Type: domain.AlertTypeReplicaFailed, Severity: domain.AlertSeverityCritical, ProviderAccountID: providerID, Bucket: obj.Bucket, Key: obj.Key, Message: cause.Error()})
-	_ = s.refreshObjectReplicaStatus(ctx, obj.Bucket, obj.Key)
+	s.recordReplicaFailure(ctx, domain.ObjectReplica{Bucket: obj.Bucket, Key: obj.Key, ProviderAccountID: providerID, Generation: obj.Generation, Status: replicaStatusFailed, Error: cause.Error(), Attempts: 1, MaxAttempts: 1, NextAttemptAt: time.Now().UTC()}, cause)
 	return cause
 }
 
+// recordReplicaFailure updates an existing replica of the same generation only,
+// so a late failure can never bring back a removed row.
+func (s *Service) recordReplicaFailure(ctx context.Context, replica domain.ObjectReplica, cause error) {
+	applied, err := s.Store.UpdateObjectReplicaState(ctx, replica)
+	if err != nil || !applied {
+		return
+	}
+	if replica.Status == replicaStatusFailed {
+		s.raiseAlert(ctx, domain.Alert{DedupeKey: "replica:" + replica.Bucket + ":" + replica.Key + ":" + replica.ProviderAccountID, Type: domain.AlertTypeReplicaFailed, Severity: domain.AlertSeverityCritical, ProviderAccountID: replica.ProviderAccountID, Bucket: replica.Bucket, Key: replica.Key, Message: cause.Error()})
+	}
+	_ = s.refreshObjectReplicaStatus(ctx, replica.Bucket, replica.Key)
+}
+
+// refreshObjectReplicaStatus recomputes the replication summary of the current
+// generation. It changes no other column, so it cannot revert a newer write.
 func (s *Service) refreshObjectReplicaStatus(ctx context.Context, bucket, key string) error {
 	obj, err := s.Store.GetObject(ctx, bucket, key)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -216,34 +260,31 @@ func (s *Service) refreshObjectReplicaStatus(ctx context.Context, bucket, key st
 	if err != nil {
 		return err
 	}
-	if len(replicas) == 0 {
-		obj.ReplicaStatus = "none"
-		return s.Store.PutObject(ctx, obj)
-	}
-	succeeded := 0
-	failed := 0
-	pending := 0
+	total, succeeded, failed := 0, 0, 0
 	for _, replica := range replicas {
+		if replica.Generation != obj.Generation {
+			continue
+		}
+		total++
 		switch replica.Status {
 		case replicaStatusSucceeded:
 			succeeded++
 		case replicaStatusFailed:
 			failed++
-		default:
-			pending++
 		}
 	}
+	var status string
 	switch {
-	case succeeded == len(replicas):
-		obj.ReplicaStatus = "completed"
+	case total == 0:
+		status = "none"
+	case succeeded == total:
+		status = "completed"
 	case succeeded > 0:
-		obj.ReplicaStatus = "partial"
-	case failed == len(replicas):
-		obj.ReplicaStatus = "failed"
-	case pending > 0:
-		obj.ReplicaStatus = "pending"
+		status = "partial"
+	case failed == total:
+		status = "failed"
 	default:
-		obj.ReplicaStatus = "pending"
+		status = "pending"
 	}
-	return s.Store.PutObject(ctx, obj)
+	return s.Store.SetObjectReplicaStatus(ctx, bucket, key, obj.Generation, status)
 }

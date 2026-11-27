@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/gnurub/bucketmux/internal/domain"
+	"github.com/gnurub/bucketmux/internal/provider"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 const repairWorkerInterval = 2 * time.Second
@@ -22,34 +25,108 @@ type RepairResult struct {
 	Message  string `json:"message"`
 }
 
+// RepairObject restores a primary blob that is missing or visibly damaged from a
+// verified replica. A provider failure that leaves the primary state unknown is
+// returned as is: it is no evidence of corruption.
 func (s *Service) RepairObject(ctx context.Context, bucket, key string) (RepairResult, error) {
 	object, account, err := s.Store.GetObjectWithProvider(ctx, bucket, key)
 	if err != nil {
 		return RepairResult{}, err
 	}
 	decrypted, adapter, err := s.providerForReplica(ctx, account)
-	if err == nil {
-		if _, headErr := adapter.Head(ctx, decrypted, object); headErr == nil {
-			return RepairResult{Bucket: bucket, Key: key, Message: "primary object is healthy"}, nil
-		}
+	if err != nil {
+		return RepairResult{}, fmt.Errorf("check primary object: %w", err)
 	}
-	body, _, err := s.getObjectFromReplica(ctx, object)
+	head, headErr := adapter.Head(ctx, decrypted, object)
+	if headErr != nil && !provider.IsNotFound(headErr) {
+		return RepairResult{}, fmt.Errorf("check primary object: %w", headErr)
+	}
+	if headErr == nil && (head.Size < 0 || head.Size == object.Size) && (head.ChecksumSHA256 == "" || object.ChecksumSHA256 == "" || strings.EqualFold(head.ChecksumSHA256, object.ChecksumSHA256)) {
+		return RepairResult{Bucket: bucket, Key: key, Message: "primary object is healthy"}, nil
+	}
+	if err := s.Store.HydrateObjectAttributes(ctx, &object); err != nil {
+		return RepairResult{}, err
+	}
+	spool, cleanup, checksum, err := s.spoolVerifiedReplica(ctx, object)
 	if err != nil {
 		return RepairResult{}, fmt.Errorf("no readable replica is available: %w", err)
 	}
-	defer func() { _ = body.Close() }()
-	stored, err := s.putOnProvider(ctx, account, domain.PutObjectInput{Bucket: object.Bucket, Key: object.Key, RemoteKey: object.RemoteKey, Size: object.Size, ContentType: object.ContentType, Metadata: object.Metadata, Tags: object.Tags, ChecksumSHA256: object.ChecksumSHA256}, body)
+	defer cleanup()
+	input := domain.PutObjectInput{Bucket: object.Bucket, Key: object.Key, Size: object.Size, ContentType: object.ContentType, Metadata: object.Metadata, Tags: object.Tags, ChecksumSHA256: checksum}
+	stored, intentID, err := s.writeBlob(ctx, account, input, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+		return s.putOnProvider(ctx, account, attempt, spool.file)
+	})
 	if err != nil {
 		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
 	}
-	object.RemoteBucket = stored.RemoteBucket
-	object.RemoteKey = stored.RemoteKey
-	object.ETag = stored.ETag
-	object.Size = stored.Size
-	if err := s.Store.PutObject(ctx, object); err != nil {
-		return RepairResult{}, err
+	defer s.discardBlob(ctx, intentID)
+	// Reclaiming the damaged blob releases its bytes, so the new one is added.
+	if err := s.Store.AccountBlobIntent(ctx, intentID, stored.Size); err != nil {
+		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
 	}
+	restored := object
+	restored.RemoteBucket = stored.RemoteBucket
+	restored.RemoteKey = stored.RemoteKey
+	restored.ETag = stored.ETag
+	restored.Size = stored.Size
+	restored.ChecksumSHA256 = checksum
+	if err := verifyBlobContent(ctx, adapter, decrypted, restored, object.Size, checksum); err != nil {
+		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
+	}
+	cleanups, err := s.Store.RelocateObject(ctx, store.Relocation{From: object, To: restored, IntentID: intentID, RepointVersions: true})
+	if err != nil {
+		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
+	}
+	s.runBlobCleanups(ctx, cleanups)
 	return RepairResult{Bucket: bucket, Key: key, Repaired: true, Message: "primary object restored from a replica"}, nil
+}
+
+// spoolVerifiedReplica stages the first replica of the current generation whose
+// bytes match the recorded size and checksum.
+func (s *Service) spoolVerifiedReplica(ctx context.Context, object domain.ObjectRecord) (*uploadSpool, func(), string, error) {
+	replicas, err := s.Store.ListObjectReplicas(ctx, object.Bucket, object.Key)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	failures := []error{errors.New("no completed replica holds a verifiable copy")}
+	for _, replica := range replicas {
+		if !usableReplica(object, replica) {
+			continue
+		}
+		expected := object.ChecksumSHA256
+		if expected == "" {
+			expected = replica.ChecksumSHA256
+		}
+		if expected == "" {
+			failures = append(failures, fmt.Errorf("replica %s has no checksum to verify against", replica.ProviderAccountID))
+			continue
+		}
+		candidate := objectRecordForReplica(object, replica)
+		account, adapter, err := s.providerForObject(ctx, candidate)
+		if err != nil || !account.Enabled {
+			failures = append(failures, fmt.Errorf("replica %s is unavailable: %w", replica.ProviderAccountID, err))
+			continue
+		}
+		body, _, err := adapter.Get(ctx, account, candidate)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("replica %s: %w", replica.ProviderAccountID, err))
+			continue
+		}
+		// One extra byte exposes a copy that is longer than the object.
+		spool, cleanup, err := s.spoolBody(body, object.Size)
+		_ = body.Close()
+		if err != nil {
+			failures = append(failures, fmt.Errorf("replica %s: %w", replica.ProviderAccountID, err))
+			continue
+		}
+		if spool.size != object.Size || !strings.EqualFold(spool.checksumSHA256, expected) {
+			cleanup()
+			failures = append(failures, fmt.Errorf("replica %s does not match the object checksum", replica.ProviderAccountID))
+			continue
+		}
+		return spool, cleanup, spool.checksumSHA256, nil
+	}
+	return nil, nil, "", errors.Join(failures...)
 }
 
 func (s *Service) CreateRepairJob(ctx context.Context, bucket, prefix string) (domain.RepairJob, error) {

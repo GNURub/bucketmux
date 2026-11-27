@@ -7,8 +7,13 @@ type MultipartUpload struct {
 	Bucket      string
 	Key         string
 	ContentType string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	// Headers, Metadata and Tags are captured when the upload is created and
+	// given to the completed object.
+	Headers   map[string]string
+	Metadata  map[string]string
+	Tags      map[string]string
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 type MultipartPart struct {

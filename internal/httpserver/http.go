@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gnurub/bucketmux/internal/admin"
@@ -12,12 +13,11 @@ import (
 )
 
 func NewHTTPHandler(svc *app.Service) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	health := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "time": time.Now().UTC().Format(time.RFC3339)})
-	})
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+	}
+	ready := func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		report, err := svc.Readiness(ctx)
@@ -26,19 +26,39 @@ func NewHTTPHandler(svc *app.Service) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(report)
-	})
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+	}
+	metrics := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = w.Write([]byte(svc.PrometheusMetrics(r.Context())))
-	})
-	mux.Handle("/uppy/s3/", gateway.NewUppyHandler(svc))
-	if svc.Config.Admin.Enabled {
-		adminHandler := admin.NewHandler(svc)
-		mux.Handle("/admin", adminHandler)
-		mux.Handle("/admin/", adminHandler)
 	}
-	mux.Handle("/", gateway.NewHandler(svc))
-	return securityHeaders(mux)
+	uppy := gateway.NewUppyHandler(svc)
+	s3 := gateway.NewHandler(svc)
+	var adminHandler http.Handler
+	if svc.Config.Admin.Enabled {
+		adminHandler = admin.NewHandler(svc)
+	}
+	// http.ServeMux is not used: it redirects paths holding "//", "." or "..",
+	// which are ordinary characters of an object key. Service routes match
+	// literally, every handler authenticates its own requests, and everything
+	// else is S3.
+	return securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path := r.URL.Path; {
+		case path == "/healthz":
+			health(w, r)
+		case path == "/readyz":
+			ready(w, r)
+		case path == "/metrics":
+			metrics(w, r)
+		case path == "/uppy/s3":
+			http.Redirect(w, r, "/uppy/s3/", http.StatusTemporaryRedirect)
+		case strings.HasPrefix(path, "/uppy/s3/"):
+			uppy.ServeHTTP(w, r)
+		case adminHandler != nil && (path == "/admin" || strings.HasPrefix(path, "/admin/")):
+			adminHandler.ServeHTTP(w, r)
+		default:
+			s3.ServeHTTP(w, r)
+		}
+	}))
 }
 
 func securityHeaders(next http.Handler) http.Handler {

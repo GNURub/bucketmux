@@ -20,6 +20,11 @@ const inventoryWorkerInterval = 2 * time.Second
 const inventoryHeartbeatInterval = 30 * time.Second
 const inventoryWorkStaleAfter = 15 * time.Minute
 
+// inventoryListingSkew widens the window in which a deletion invalidates a
+// listing, to cover clock differences between instances and listings that lag
+// behind deletes.
+const inventoryListingSkew = 5 * time.Minute
+
 type CreateInventoryJobInput struct {
 	ProviderAccountID string
 	Bucket            string
@@ -145,9 +150,14 @@ func (s *Service) RunInventoryJob(ctx context.Context, id string) error {
 	if !ok {
 		return s.failInventoryJob(ctx, &job, fmt.Errorf("%w: %s", ErrProviderCapabilityUnsupported, account.Kind))
 	}
+	locate, err := s.blobLocator(ctx)
+	if err != nil {
+		return s.failInventoryJob(ctx, &job, err)
+	}
 	seen := map[string]struct{}{}
 	token := ""
 	for {
+		listedAt := time.Now().UTC().Add(-inventoryListingSkew)
 		page, err := lister.ListObjects(ctx, account, job.RemoteBucket, job.Prefix, token, 1000)
 		if err != nil {
 			return s.failInventoryJob(ctx, &job, err)
@@ -156,25 +166,18 @@ func (s *Service) RunInventoryJob(ctx context.Context, id string) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			job.DiscoveredObjects++
 			seen[remote.Key] = struct{}{}
-			existing, getErr := s.Store.GetObject(ctx, job.Bucket, remote.Key)
-			if getErr == nil && existing.ProviderAccountID != account.ID {
+			// BucketMux's own blobs are not objects of the bucket.
+			if provider.IsInternalBlobKey(remote.Key) {
 				continue
 			}
-			if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
-				return s.failInventoryJob(ctx, &job, getErr)
-			}
-			createdAt := remote.LastModified
-			if createdAt.IsZero() {
-				createdAt = time.Now().UTC()
-			}
-			if err := s.Store.PutObject(ctx, domain.ObjectRecord{Bucket: job.Bucket, Key: remote.Key, ProviderAccountID: account.ID, RemoteBucket: job.RemoteBucket, RemoteKey: remote.Key, Size: remote.Size, ContentType: remote.ContentType, ETag: remote.ETag, ReplicaStatus: "none", CreatedAt: createdAt}); err != nil {
+			job.DiscoveredObjects++
+			imported, err := s.importRemoteObject(ctx, job, account, remote, listedAt, locate)
+			if err != nil {
 				return s.failInventoryJob(ctx, &job, err)
 			}
-			if getErr != nil {
+			if imported {
 				job.ImportedObjects++
-				_ = s.Store.AddProviderUsage(ctx, account.ID, remote.Size)
 			}
 		}
 		_ = s.Store.UpdateInventoryJob(ctx, job)
@@ -184,6 +187,7 @@ func (s *Service) RunInventoryJob(ctx context.Context, id string) error {
 		token = page.NextContinuationToken
 	}
 	if job.Mode == domain.InventoryModeReconcile {
+		listedNamespaces := map[string]map[string]struct{}{}
 		startAfter := ""
 		for {
 			indexed, err := s.Store.ListObjectsAfter(ctx, job.Bucket, job.Prefix, startAfter, 1000)
@@ -191,10 +195,25 @@ func (s *Service) RunInventoryJob(ctx context.Context, id string) error {
 				return s.failInventoryJob(ctx, &job, err)
 			}
 			for _, object := range indexed {
-				if object.ProviderAccountID == account.ID {
-					if _, ok := seen[object.RemoteKey]; !ok {
-						job.MissingObjects++
+				if object.ProviderAccountID != account.ID {
+					continue
+				}
+				present := seen
+				// A generated key does not share the prefix of its object
+				// key, so its namespace is listed separately.
+				if provider.IsGeneratedBlobKey(object.RemoteKey) {
+					listed, ok := listedNamespaces[object.RemoteBucket]
+					if !ok {
+						listed, err = listRemoteKeys(ctx, lister, account, object.RemoteBucket, provider.BlobKeyNamespace(job.Bucket))
+						if err != nil {
+							return s.failInventoryJob(ctx, &job, err)
+						}
+						listedNamespaces[object.RemoteBucket] = listed
 					}
+					present = listed
+				}
+				if _, ok := present[object.RemoteKey]; !ok {
+					job.MissingObjects++
 				}
 			}
 			if len(indexed) < 1000 {
@@ -207,6 +226,46 @@ func (s *Service) RunInventoryJob(ctx context.Context, id string) error {
 	job.FinishedAt = time.Now().UTC()
 	job.LastError = ""
 	return s.Store.UpdateInventoryJob(ctx, job)
+}
+
+// importRemoteObject indexes a listed blob as a new object. It only inserts
+// unknown keys, and never a blob that the index or a pending cleanup already
+// refers to, so managed rows are never repointed and no byte is counted twice.
+func (s *Service) importRemoteObject(ctx context.Context, job domain.InventoryJob, account domain.ProviderAccount, remote domain.ProviderObject, listedAt time.Time, locate func(domain.ObjectRecord) string) (bool, error) {
+	if time.Since(listedAt) > store.BlobTombstoneRetention/2 {
+		return false, fmt.Errorf("listing is too old to be imported safely")
+	}
+	if _, err := s.Store.GetObject(ctx, job.Bucket, remote.Key); !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
+	location := locate(domain.ObjectRecord{Bucket: job.RemoteBucket, ProviderAccountID: account.ID, RemoteBucket: job.RemoteBucket, RemoteKey: remote.Key})
+	referenced, err := s.blobReferenced(ctx, locate, location, remote.Key, false, nil)
+	if err != nil || referenced {
+		return false, err
+	}
+	createdAt := remote.LastModified
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	return s.Store.ImportObject(ctx, domain.ObjectRecord{Bucket: job.Bucket, Key: remote.Key, ProviderAccountID: account.ID, RemoteBucket: job.RemoteBucket, RemoteKey: remote.Key, Size: remote.Size, ContentType: remote.ContentType, ETag: remote.ETag, ReplicaStatus: "none", Generation: newGeneration(), CreatedAt: createdAt}, listedAt)
+}
+
+func listRemoteKeys(ctx context.Context, lister provider.ObjectLister, account domain.ProviderAccount, bucket, prefix string) (map[string]struct{}, error) {
+	keys := map[string]struct{}{}
+	token := ""
+	for {
+		page, err := lister.ListObjects(ctx, account, bucket, prefix, token, 1000)
+		if err != nil {
+			return nil, err
+		}
+		for _, object := range page.Objects {
+			keys[object.Key] = struct{}{}
+		}
+		if page.NextContinuationToken == "" || page.NextContinuationToken == token {
+			return keys, nil
+		}
+		token = page.NextContinuationToken
+	}
 }
 
 func (s *Service) failInventoryJob(ctx context.Context, job *domain.InventoryJob, cause error) error {

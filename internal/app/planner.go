@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gnurub/bucketmux/internal/domain"
+	placement "github.com/gnurub/bucketmux/internal/router"
 )
 
 const bytesPerGiB = 1024 * 1024 * 1024
@@ -67,7 +68,7 @@ func (s *Service) PlanPlacement(ctx context.Context, bucket string, size int64) 
 			candidate.Eligible, candidate.Reason = false, "provider is temporarily unavailable: "+provider.AvailabilityStatus
 		case remaining < size:
 			candidate.Eligible, candidate.Reason = false, "insufficient capacity"
-		case intSetting(provider.Settings, "max_object_size_bytes") > 0 && size > intSetting(provider.Settings, "max_object_size_bytes"):
+		case placement.MaxObjectSize(provider) > 0 && size > placement.MaxObjectSize(provider):
 			candidate.Eligible, candidate.Reason = false, "object exceeds provider size policy"
 		case intSetting(provider.Settings, "min_free_bytes") > 0 && remaining-size < intSetting(provider.Settings, "min_free_bytes"):
 			candidate.Eligible, candidate.Reason = false, "minimum free capacity policy would be violated"

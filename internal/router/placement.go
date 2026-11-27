@@ -67,7 +67,7 @@ func (r *PlacementRouter) Choose(ctx context.Context, input domain.PutObjectInpu
 }
 
 func violatesProviderPolicy(p domain.ProviderAccount, input domain.PutObjectInput) bool {
-	if maxObjectSize := int64Setting(p, "max_object_size_bytes"); maxObjectSize > 0 && input.Size > maxObjectSize {
+	if maxObjectSize := MaxObjectSize(p); maxObjectSize > 0 && input.Size > maxObjectSize {
 		return true
 	}
 	if minFree := int64Setting(p, "min_free_bytes"); minFree > 0 && remaining(p)-input.Size < minFree {
@@ -83,6 +83,22 @@ func violatesProviderPolicy(p domain.ProviderAccount, input domain.PutObjectInpu
 		}
 	}
 	return false
+}
+
+// cloudinaryMaxObjectSize is the largest upload Cloudinary accepts in one
+// request, which is the only way its adapter uploads.
+const cloudinaryMaxObjectSize = 100_000_000
+
+// MaxObjectSize is the largest object that may be placed on a provider, or zero
+// when there is no limit.
+func MaxObjectSize(p domain.ProviderAccount) int64 {
+	if configured := int64Setting(p, "max_object_size_bytes"); configured > 0 {
+		return configured
+	}
+	if p.Kind == domain.ProviderKindCloudinary {
+		return cloudinaryMaxObjectSize
+	}
+	return 0
 }
 
 func providerCost(p domain.ProviderAccount) float64 {
@@ -127,7 +143,7 @@ func providerUnavailable(p domain.ProviderAccount, now time.Time) bool {
 	if p.AvailabilityStatus == "" {
 		return false
 	}
-	if (p.AvailabilityStatus == "throttled" || p.AvailabilityStatus == "unavailable") && !p.UnavailableUntil.IsZero() && !p.UnavailableUntil.After(now) {
+	if (p.AvailabilityStatus == "throttled" || p.AvailabilityStatus == "unavailable" || p.AvailabilityStatus == "credentials") && !p.UnavailableUntil.IsZero() && !p.UnavailableUntil.After(now) {
 		return false
 	}
 	return true

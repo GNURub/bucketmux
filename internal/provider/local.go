@@ -31,7 +31,8 @@ func (a *LocalAdapter) Put(ctx context.Context, account domain.ProviderAccount, 
 	if err != nil {
 		return domain.StoredObject{}, err
 	}
-	path, err := a.objectPath(account, input.Bucket, remoteKey)
+	directory, remoteBucket := a.writeBucket(account, input)
+	path, err := a.objectPath(account, directory, remoteKey)
 	if err != nil {
 		return domain.StoredObject{}, err
 	}
@@ -75,7 +76,7 @@ func (a *LocalAdapter) Put(ctx context.Context, account domain.ProviderAccount, 
 	}
 	return domain.StoredObject{
 		ProviderAccountID: account.ID,
-		RemoteBucket:      account.Bucket,
+		RemoteBucket:      remoteBucket,
 		RemoteKey:         remoteKey,
 		Size:              written,
 		ContentType:       contentType,
@@ -92,7 +93,8 @@ func (a *LocalAdapter) PutPrepared(ctx context.Context, account domain.ProviderA
 	if err != nil {
 		return domain.StoredObject{}, err
 	}
-	path, err := a.objectPath(account, input.Bucket, remoteKey)
+	directory, remoteBucket := a.writeBucket(account, input)
+	path, err := a.objectPath(account, directory, remoteKey)
 	if err != nil {
 		return domain.StoredObject{}, err
 	}
@@ -123,7 +125,7 @@ func (a *LocalAdapter) PutPrepared(ctx context.Context, account domain.ProviderA
 	}
 	return domain.StoredObject{
 		ProviderAccountID: account.ID,
-		RemoteBucket:      account.Bucket,
+		RemoteBucket:      remoteBucket,
 		RemoteKey:         remoteKey,
 		Size:              upload.Size,
 		ContentType:       contentType,
@@ -185,38 +187,27 @@ func (a *LocalAdapter) ListObjects(_ context.Context, account domain.ProviderAcc
 	}
 	root = filepath.Dir(root)
 	objects := make([]domain.ProviderObject, 0)
-	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		key, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		key = filepath.ToSlash(key)
-		if key <= continuationToken || !strings.HasPrefix(key, prefix) {
-			return nil
-		}
+	// One more than the limit tells whether another page follows.
+	err = walkKeys(root, "", prefix, continuationToken, func(key string, entry os.DirEntry) (bool, error) {
 		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		objects = append(objects, domain.ProviderObject{Key: key, Size: info.Size(), ContentType: mime.TypeByExtension(filepath.Ext(key)), LastModified: info.ModTime().UTC()})
-		if len(objects) > limit {
-			return filepath.SkipAll
-		}
-		return nil
+		return len(objects) <= limit, nil
 	})
-	if os.IsNotExist(err) {
+	if errors.Is(err, errStopWalk) {
+		err = nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
 		return domain.ProviderObjectPage{Objects: []domain.ProviderObject{}}, nil
 	}
 	if err != nil {
 		return domain.ProviderObjectPage{}, fmt.Errorf("inventory local objects: %w", err)
 	}
-	slices.SortFunc(objects, func(a, b domain.ProviderObject) int { return strings.Compare(a.Key, b.Key) })
 	page := domain.ProviderObjectPage{Objects: objects}
 	if len(page.Objects) > limit {
 		page.Objects = page.Objects[:limit]
@@ -225,8 +216,113 @@ func (a *LocalAdapter) ListObjects(_ context.Context, account domain.ProviderAcc
 	return page, nil
 }
 
+var errStopWalk = errors.New("stop walking")
+
+// walkKeys visits, in ascending key order, the files below directory whose key
+// has prefix and sorts after token. A plain directory walk would not do: it
+// visits "a/b" before "a.txt", which sorts first.
+func walkKeys(directory, base, prefix, token string, visit func(string, os.DirEntry) (bool, error)) error {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		if base != "" && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	// Every key below a directory starts with its name and a slash.
+	sortName := func(entry os.DirEntry) string {
+		if entry.IsDir() {
+			return entry.Name() + "/"
+		}
+		return entry.Name()
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(sortName(a), sortName(b)) })
+	for _, entry := range entries {
+		key := base + sortName(entry)
+		if entry.IsDir() {
+			mayMatch := strings.HasPrefix(key, prefix) || strings.HasPrefix(prefix, key)
+			mayFollow := key > token || strings.HasPrefix(token, key)
+			if mayMatch && mayFollow {
+				if err := walkKeys(filepath.Join(directory, entry.Name()), key, prefix, token, visit); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if key <= token || !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		more, err := visit(key, entry)
+		if err != nil {
+			return err
+		}
+		if !more {
+			return errStopWalk
+		}
+	}
+	return nil
+}
+
+// UsedBytes measures every blob below the provider root: the namespace of
+// generated keys and the logical bucket directories that older releases wrote
+// to. Listing the configured bucket alone would report neither of the latter.
+func (a *LocalAdapter) UsedBytes(ctx context.Context, account domain.ProviderAccount) (int64, error) {
+	root, err := a.providerRoot(account)
+	if err != nil {
+		return 0, err
+	}
+	var used int64
+	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Files directly in the root belong to no bucket, and uploads in
+		// progress are covered by reservations.
+		name := entry.Name()
+		if !entry.Type().IsRegular() || filepath.Dir(path) == root || strings.HasPrefix(name, ".bucketmux-upload-") && strings.HasSuffix(name, ".tmp") {
+			return nil
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		used += info.Size()
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("measure local usage: %w", err)
+	}
+	return used, nil
+}
+
+func (a *LocalAdapter) GetRange(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord, offset, length int64) (io.ReadCloser, domain.ObjectRecord, error) {
+	body, record, err := a.Get(ctx, account, obj)
+	if err != nil {
+		return nil, record, err
+	}
+	seeker, ok := body.(io.Seeker)
+	if !ok {
+		_ = body.Close()
+		return nil, record, errors.New("local object is not seekable")
+	}
+	if _, err := seeker.Seek(offset, io.SeekStart); err != nil {
+		_ = body.Close()
+		return nil, record, fmt.Errorf("seek local object: %w", err)
+	}
+	return &limitedReadCloser{Reader: io.LimitReader(body, length), Closer: body}, record, nil
+}
+
 func (a *LocalAdapter) Get(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (io.ReadCloser, domain.ObjectRecord, error) {
-	path, err := a.objectPath(account, obj.Bucket, obj.RemoteKey)
+	path, err := a.recordPath(account, obj)
 	if err != nil {
 		return nil, obj, err
 	}
@@ -238,7 +334,7 @@ func (a *LocalAdapter) Get(ctx context.Context, account domain.ProviderAccount, 
 }
 
 func (a *LocalAdapter) Head(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) (domain.ObjectRecord, error) {
-	path, err := a.objectPath(account, obj.Bucket, obj.RemoteKey)
+	path, err := a.recordPath(account, obj)
 	if err != nil {
 		return obj, err
 	}
@@ -251,7 +347,7 @@ func (a *LocalAdapter) Head(ctx context.Context, account domain.ProviderAccount,
 }
 
 func (a *LocalAdapter) Delete(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord) error {
-	path, err := a.objectPath(account, obj.Bucket, obj.RemoteKey)
+	path, err := a.recordPath(account, obj)
 	if err != nil {
 		return err
 	}
@@ -259,6 +355,60 @@ func (a *LocalAdapter) Delete(ctx context.Context, account domain.ProviderAccoun
 		return fmt.Errorf("delete local object: %w", err)
 	}
 	return nil
+}
+
+func (a *LocalAdapter) BlobLocation(account domain.ProviderAccount, obj domain.ObjectRecord) (string, error) {
+	path, err := a.recordPath(account, obj)
+	if err != nil {
+		return "", err
+	}
+	return "file://" + path, nil
+}
+
+// RemoteBucketFor is the directory, below the provider root, that holds the
+// blobs written under generated keys.
+func (a *LocalAdapter) RemoteBucketFor(account domain.ProviderAccount) string {
+	if bucket, err := safePathSegment(account.Bucket); err == nil {
+		return bucket
+	}
+	return "bucketmux-data"
+}
+
+// writeBucket returns the directory to write to and the remote bucket to
+// persist. Generated keys live under the persisted remote bucket. Other keys
+// keep the layout of older releases, below the logical bucket.
+func (a *LocalAdapter) writeBucket(account domain.ProviderAccount, input domain.PutObjectInput) (string, string) {
+	if IsGeneratedBlobKey(input.StorageKey()) {
+		bucket := a.RemoteBucketFor(account)
+		return bucket, bucket
+	}
+	return input.Bucket, account.Bucket
+}
+
+// recordPath resolves the file of an indexed record. Generated keys live below
+// the persisted remote bucket. Older releases stored uploads below the logical
+// bucket, whatever remote bucket they recorded, so that location wins for their
+// keys. Only inventory imports, which have no checksum, can point at a file that
+// exists solely below the recorded remote bucket.
+func (a *LocalAdapter) recordPath(account domain.ProviderAccount, obj domain.ObjectRecord) (string, error) {
+	if IsGeneratedBlobKey(obj.RemoteKey) {
+		return a.objectPath(account, obj.RemoteBucket, obj.RemoteKey)
+	}
+	path, err := a.objectPath(account, obj.Bucket, obj.RemoteKey)
+	if err != nil || obj.ChecksumSHA256 != "" || obj.RemoteBucket == "" || obj.RemoteBucket == obj.Bucket {
+		return path, err
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		return path, nil
+	}
+	imported, importErr := a.objectPath(account, obj.RemoteBucket, obj.RemoteKey)
+	if importErr != nil {
+		return path, nil
+	}
+	if _, statErr := os.Stat(imported); statErr != nil {
+		return path, nil
+	}
+	return imported, nil
 }
 
 func (a *LocalAdapter) Health(ctx context.Context, account domain.ProviderAccount) domain.ProviderHealth {

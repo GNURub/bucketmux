@@ -59,7 +59,7 @@ func TestAdvancedObjectCompatibility(t *testing.T) {
 	addAuth(get)
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, get)
-	if response.Code != http.StatusOK || response.Body.String() != "source-data" || response.Header().Get("X-Amz-Meta-Owner") != "media-team" {
+	if response.Code != http.StatusOK || response.Body.String() != "source-data" || strings.Join(exactHeader(response.Header(), "x-amz-meta-owner"), ",") != "media-team" {
 		t.Fatalf("copied GET status=%d body=%q headers=%v", response.Code, response.Body.String(), response.Header())
 	}
 
@@ -205,7 +205,7 @@ func TestPresignedPOSTPolicyUpload(t *testing.T) {
 	defer cleanup()
 	now := time.Now().UTC()
 	credential := "ak/" + now.Format("20060102") + "/auto/s3/aws4_request"
-	policyDocument := map[string]any{"expiration": now.Add(10 * time.Minute).Format(time.RFC3339), "conditions": []any{map[string]string{"bucket": "images"}, []any{"starts-with", "$key", "browser/"}, map[string]string{"x-amz-algorithm": "AWS4-HMAC-SHA256"}, map[string]string{"x-amz-credential": credential}, map[string]string{"x-amz-date": now.Format("20060102T150405Z")}, []any{"content-length-range", 1, 100}}}
+	policyDocument := map[string]any{"expiration": now.Add(10 * time.Minute).Format(time.RFC3339), "conditions": []any{map[string]string{"bucket": "images"}, []any{"starts-with", "$key", "browser/"}, map[string]string{"x-amz-algorithm": "AWS4-HMAC-SHA256"}, map[string]string{"x-amz-credential": credential}, map[string]string{"x-amz-date": now.Format("20060102T150405Z")}, []any{"content-length-range", 1, 100}, map[string]string{"success_action_status": "201"}}}
 	policyJSON, _ := json.Marshal(policyDocument)
 	policy := base64.StdEncoding.EncodeToString(policyJSON)
 	signature := hex.EncodeToString(hmacSHA256(deriveSigningKey("sk", now.Format("20060102"), "auto", "s3"), policy))

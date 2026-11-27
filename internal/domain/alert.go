@@ -9,6 +9,7 @@ const (
 	AlertTypeProviderDegraded   = "provider.degraded"
 	AlertTypeReplicaFailed      = "replica.failed"
 	AlertTypeWASMPluginFailed   = "wasm_plugin.failed"
+	AlertTypeBlobCleanupFailed  = "blob_cleanup.failed"
 
 	AlertSeverityWarning  = "warning"
 	AlertSeverityCritical = "critical"
