@@ -38,7 +38,11 @@ type DeleteObjectResult struct {
 }
 
 func (s *Service) GetProtectedObject(ctx context.Context, bucket, key, versionID string) (domain.ObjectRecord, error) {
-	if versionID != "" {
+	unversioned, err := s.currentIsNullVersion(ctx, bucket, key, versionID)
+	if err != nil {
+		return domain.ObjectRecord{}, err
+	}
+	if versionID != "" && !unversioned {
 		return s.Store.GetObjectVersion(ctx, bucket, key, versionID)
 	}
 	object, err := s.Store.GetObject(ctx, bucket, key)
@@ -223,6 +227,9 @@ func (s *Service) deleteCurrentObject(ctx context.Context, bucket domain.Bucket,
 		if _, lookupErr := s.Store.GetObject(ctx, bucket.Name, key); !errors.Is(lookupErr, store.ErrNotFound) {
 			return DeleteObjectResult{}, errors.Join(errors.New("the provider of the object is unavailable"), lookupErr)
 		}
+		if options.Expected == nil && !options.onlyUnversioned {
+			return s.deleteHiddenNullVersion(ctx, bucket, key, options, err)
+		}
 	}
 	if err != nil {
 		return DeleteObjectResult{}, err
@@ -247,6 +254,12 @@ func (s *Service) deleteCurrentObject(ctx context.Context, bucket domain.Bucket,
 	current := object
 	change := store.ObjectChange{Bucket: bucket.Name, Key: key, Current: &current}
 	var result DeleteObjectResult
+	// A delete that names "null" removes only what that name serves.
+	if !options.onlyUnversioned {
+		if change.RemoveVersion, err = s.replacedNullVersion(ctx, bucket, key, options); err != nil {
+			return DeleteObjectResult{}, err
+		}
+	}
 	switch {
 	case bucket.VersioningEnabled && !options.Permanent:
 		preserved, add, refresh, err := s.preserveAsVersion(ctx, object)
@@ -261,13 +274,42 @@ func (s *Service) deleteCurrentObject(ctx context.Context, bucket domain.Bucket,
 		change.AddVersions = append(change.AddVersions, domain.ObjectRecord{Bucket: bucket.Name, Key: key, VersionID: result.VersionID, IsDeleteMarker: true, CreatedAt: time.Now().UTC()})
 	case bucket.TrashEnabled && !options.Permanent:
 		now := time.Now().UTC()
-		change.AddTrash = &domain.TrashRecord{ID: randomIdentifier("trash-", 10), Object: object, DeletedAt: now, PurgeAfter: now.Add(time.Duration(bucket.TrashRetentionDays) * 24 * time.Hour)}
+		change.AddTrash = newTrashRecord(bucket, object, now)
+		if replaced := change.RemoveVersion; replaced != nil && !sameBlobAs(*replaced, object) {
+			change.AddReplacedTrash = newTrashRecord(bucket, *replaced, now)
+		}
 	}
 	if err := s.applyObjectChange(ctx, change); err != nil {
 		return DeleteObjectResult{}, err
 	}
 	s.dispatchObjectHook(ctx, domain.HookEventObjectDeleted, object)
 	return result, nil
+}
+
+func newTrashRecord(bucket domain.Bucket, object domain.ObjectRecord, now time.Time) *domain.TrashRecord {
+	return &domain.TrashRecord{ID: randomIdentifier("trash-", 10), Object: object, DeletedAt: now, PurgeAfter: now.Add(time.Duration(bucket.TrashRetentionDays) * 24 * time.Hour)}
+}
+
+// deleteHiddenNullVersion handles a delete without versioning of a key that has
+// no current object: it still replaces a stored "null" version. notFound is
+// returned when there is none.
+func (s *Service) deleteHiddenNullVersion(ctx context.Context, bucket domain.Bucket, key string, options DeleteObjectOptions, notFound error) (DeleteObjectResult, error) {
+	replaced, err := s.replacedNullVersion(ctx, bucket, key, options)
+	if err != nil {
+		return DeleteObjectResult{}, err
+	}
+	if replaced == nil {
+		return DeleteObjectResult{}, notFound
+	}
+	change := store.ObjectChange{Bucket: bucket.Name, Key: key, RemoveVersion: replaced}
+	if bucket.TrashEnabled && !options.Permanent {
+		change.AddTrash = newTrashRecord(bucket, *replaced, time.Now().UTC())
+	}
+	if err := s.applyObjectChange(ctx, change); err != nil {
+		return DeleteObjectResult{}, err
+	}
+	s.dispatchObjectHook(ctx, domain.HookEventObjectDeleted, *replaced)
+	return DeleteObjectResult{}, nil
 }
 
 func validateObjectDeletion(object domain.ObjectRecord, options DeleteObjectOptions) error {

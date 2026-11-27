@@ -92,10 +92,13 @@ func init() {
 		{level: bucketLevel, method: http.MethodGet, selector: "versioning", permission: "s3:ListBucket", handle: bucketHandler((*Handler).getBucketVersioning)},
 		{level: bucketLevel, method: http.MethodGet, selector: "object-lock", permission: "s3:ListBucket", handle: bucketHandler((*Handler).getBucketObjectLock)},
 		{level: bucketLevel, method: http.MethodGet, selector: "notification", permission: "s3:ListBucket", handle: bucketHandler((*Handler).getBucketNotification)},
-		{level: bucketLevel, method: http.MethodPut, permission: "s3:CreateBucket", handle: bucketHandler((*Handler).createBucket)},
-		{level: bucketLevel, method: http.MethodPut, selector: "versioning", permission: "s3:PutBucketVersioning", handle: bucketHandler((*Handler).putBucketVersioning)},
-		{level: bucketLevel, method: http.MethodPut, selector: "object-lock", permission: "s3:PutBucketObjectLockConfiguration", handle: bucketHandler((*Handler).putBucketObjectLock)},
-		{level: bucketLevel, method: http.MethodPut, selector: "notification", permission: "s3:CreateBucket", handle: bucketHandler((*Handler).putBucketNotification)},
+		{level: bucketLevel, method: http.MethodPut, permission: "s3:CreateBucket",
+			handle: func(h *Handler, w http.ResponseWriter, r *http.Request, c routeContext) {
+				h.createBucket(w, r, c.bucket, c.principal)
+			}},
+		{level: bucketLevel, method: http.MethodPut, selector: "versioning", permission: permissionPutVersioning, handle: bucketHandler((*Handler).putBucketVersioning)},
+		{level: bucketLevel, method: http.MethodPut, selector: "object-lock", permission: permissionPutObjectLock, handle: bucketHandler((*Handler).putBucketObjectLock)},
+		{level: bucketLevel, method: http.MethodPut, selector: "notification", permission: permissionPutNotification, handle: bucketHandler((*Handler).putBucketNotification)},
 		// Only a request without any subresource deletes the bucket itself.
 		{level: bucketLevel, method: http.MethodDelete, permission: permissionDeleteBucket, handle: (*Handler).deleteBucket},
 		{level: bucketLevel, method: http.MethodPost, selector: "delete", permission: "s3:DeleteObject",

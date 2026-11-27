@@ -136,9 +136,9 @@ func sendTransfer(client *http.Client, req *http.Request, account domain.Provide
 	} else {
 		watchdog.Stop()
 	}
-	// The transport bounds the wait for response headers once the request has
-	// been written.
-	res, err := client.Do(req)
+	// A download waits only briefly for response headers. For an upload the
+	// transport bounds that wait once the request has been written.
+	res, err := do(client, req, account)
 	if upload != nil {
 		upload.detach()
 	}

@@ -10,15 +10,6 @@ import (
 	"github.com/gnurub/bucketmux/internal/domain"
 )
 
-func (s *Store) PutObjectAttributes(ctx context.Context, object domain.ObjectRecord) error {
-	query, args, err := objectAttributesUpsert(object)
-	if err != nil {
-		return err
-	}
-	_, err = s.exec(ctx, query, args...)
-	return err
-}
-
 // PutCurrentObjectAttributes writes the attributes of the current object only
 // while object.Generation is still current and the lock state is unchanged, so
 // that a slow writer can neither attach version or lock state to different

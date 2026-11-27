@@ -42,6 +42,9 @@ type Service struct {
 	// blobIntentRenewEvery overrides how often running uploads renew their
 	// write intent.
 	blobIntentRenewEvery time.Duration
+	// multipartTouchEvery overrides how often a transfer renews its multipart
+	// upload.
+	multipartTouchEvery time.Duration
 
 	Coordinator     coordination.Coordinator
 	WorkerLeaseTTL  time.Duration
@@ -145,6 +148,9 @@ func NewService(ctx context.Context, cfg config.Config) (*Service, error) {
 	svc.workerWG.Go(func() {
 		svc.StartQuotaReconciliationWorker(workerCtx)
 	})
+	svc.workerWG.Go(func() {
+		svc.StartMultipartExpiryWorker(workerCtx)
+	})
 	if cfg.WASMPlugins.Enabled {
 		svc.workerWG.Go(func() {
 			svc.StartWASMPluginWorker(workerCtx)
@@ -166,7 +172,6 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 		if b.Name == "" {
 			continue
 		}
-		replicationProviderIDs := normalizeProviderIDs(b.ReplicationProviderIDs)
 		bucket, err := s.Store.GetBucket(ctx, b.Name)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("load bucket %s: %w", b.Name, err)
@@ -175,8 +180,13 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 			bucket = domain.Bucket{Name: b.Name}
 		}
 		persistedLock := bucket.ObjectLockEnabled
-		bucket.ReplicationEnabled = len(replicationProviderIDs) > 0 || b.ReplicationEnabled
-		bucket.ReplicationProviderIDs = replicationProviderIDs
+		// Targets the file does not mention keep what the admin API set; an
+		// explicit empty list clears them.
+		if b.ReplicationProviderIDs != nil {
+			bucket.ReplicationProviderIDs = normalizeProviderIDs(b.ReplicationProviderIDs)
+			bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
+		}
+		bucket.ReplicationEnabled = bucket.ReplicationEnabled || b.ReplicationEnabled
 		if b.VersioningEnabled != nil {
 			bucket.VersioningEnabled = *b.VersioningEnabled
 		}
@@ -227,9 +237,17 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 		if p.Enabled != nil {
 			enabled = *p.Enabled
 		}
+		stored, err := s.Store.GetProvider(ctx, p.ID)
+		exists := err == nil
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("load provider %s: %w", p.ID, err)
+		}
+		// A file without a secret keeps the stored one.
 		secretEncrypted := ""
+		if exists {
+			secretEncrypted = stored.SecretEncrypted
+		}
 		if p.SecretKey != "" {
-			var err error
 			secretEncrypted, err = s.Secrets.Encrypt(p.SecretKey)
 			if err != nil {
 				return fmt.Errorf("encrypt provider %s secret: %w", p.ID, err)
@@ -252,6 +270,7 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 			Enabled:         enabled,
 			Settings:        p.Settings,
 		}
+		keepVercelAccess(&account, stored)
 		if err := s.Store.UpsertProvider(ctx, account); err != nil {
 			return fmt.Errorf("bootstrap provider %s: %w", p.ID, err)
 		}
@@ -298,6 +317,10 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 		return domain.ObjectRecord{}, err
 	}
 	if err := checkWriteCondition(input.Condition, existing, !isNewObject); err != nil {
+		return domain.ObjectRecord{}, err
+	}
+	replacedNull, err := s.replacedNullVersion(ctx, bucket, input.Key, DeleteObjectOptions{})
+	if err != nil {
 		return domain.ObjectRecord{}, err
 	}
 	if bucket.ObjectLockEnabled && input.RetentionMode == "" {
@@ -416,7 +439,7 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 		obj.VersionID = randomIdentifier("v-", 12)
 	}
 	for attempt := 1; ; attempt++ {
-		change := store.ObjectChange{Bucket: obj.Bucket, Key: obj.Key, Next: &obj, ReplicaTargets: targets, IntentID: intentID}
+		change := store.ObjectChange{Bucket: obj.Bucket, Key: obj.Key, Next: &obj, ReplicaTargets: targets, IntentID: intentID, RemoveVersion: replacedNull}
 		if !isNewObject {
 			current := existing
 			change.Current = &current
@@ -439,7 +462,9 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			indexed = true
 			break
 		}
-		if !errors.Is(err, store.ErrGenerationConflict) || attempt >= maxCommitAttempts {
+		// A replaced "null" version that disappeared is also a lost race.
+		lostRace := errors.Is(err, store.ErrGenerationConflict) || replacedNull != nil && errors.Is(err, store.ErrNotFound)
+		if !lostRace || attempt >= maxCommitAttempts {
 			return domain.ObjectRecord{}, fmt.Errorf("index object: %w", err)
 		}
 		// Another writer changed the key. Unconditional writes still win, but
@@ -448,6 +473,9 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			return domain.ObjectRecord{}, err
 		}
 		if err := checkWriteCondition(input.Condition, existing, !isNewObject); err != nil {
+			return domain.ObjectRecord{}, err
+		}
+		if replacedNull, err = s.replacedNullVersion(ctx, bucket, input.Key, DeleteObjectOptions{}); err != nil {
 			return domain.ObjectRecord{}, err
 		}
 	}
@@ -717,8 +745,15 @@ func (s *Service) UpsertProviderFromAdmin(ctx context.Context, account domain.Pr
 			return err
 		}
 		account.SecretEncrypted = encrypted
-	} else if existing, err := s.Store.GetProvider(ctx, account.ID); err == nil {
-		account.SecretEncrypted = existing.SecretEncrypted
+	}
+	switch existing, err := s.Store.GetProvider(ctx, account.ID); {
+	case err == nil:
+		if secretKey == "" {
+			account.SecretEncrypted = existing.SecretEncrypted
+		}
+		keepVercelAccess(&account, existing)
+	case !errors.Is(err, store.ErrNotFound):
+		return err
 	}
 	validation, err := s.ValidateProvider(ctx, account)
 	if err != nil {

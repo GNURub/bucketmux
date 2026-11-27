@@ -90,6 +90,9 @@ func TestRecoverStaleDurableWork(t *testing.T) {
 		t.Fatalf("TouchObjectReplica() error = %v", err)
 	}
 
+	if err := s.UpsertBucket(ctx, domain.Bucket{Name: "images"}); err != nil {
+		t.Fatalf("UpsertBucket() error = %v", err)
+	}
 	job := domain.MigrationJob{ID: "stale-migration", Bucket: "images", SourceProviderID: "source", TargetProviderID: "target", Mode: domain.MigrationModeCopy, Status: domain.MigrationStatusRunning, TotalObjects: 4, ProcessedObjects: 2, SucceededObjects: 2, CurrentKey: "b.txt", StartedAt: now.Add(-2 * time.Hour)}
 	if err := s.CreateMigrationJob(ctx, job); err != nil {
 		t.Fatalf("CreateMigrationJob() error = %v", err)

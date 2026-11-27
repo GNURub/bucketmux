@@ -277,6 +277,9 @@ func (a *LocalAdapter) UsedBytes(ctx context.Context, account domain.ProviderAcc
 			if errors.Is(walkErr, os.ErrNotExist) {
 				return nil
 			}
+			if errors.Is(walkErr, os.ErrPermission) && reservedDirectory(root, path) {
+				return filepath.SkipDir
+			}
 			return walkErr
 		}
 		if err := ctx.Err(); err != nil {
@@ -302,6 +305,15 @@ func (a *LocalAdapter) UsedBytes(ctx context.Context, account domain.ProviderAcc
 		return 0, fmt.Errorf("measure local usage: %w", err)
 	}
 	return used, nil
+}
+
+// reservedDirectory reports whether path is a directory directly below the
+// provider root that belongs to the filesystem and never holds blobs: lost+found
+// or a hidden one such as .snapshot. Any other unreadable directory may hold
+// blobs, and skipping it would under-count them.
+func reservedDirectory(root, path string) bool {
+	name := filepath.Base(path)
+	return filepath.Dir(path) == root && (name == "lost+found" || strings.HasPrefix(name, "."))
 }
 
 func (a *LocalAdapter) GetRange(ctx context.Context, account domain.ProviderAccount, obj domain.ObjectRecord, offset, length int64) (io.ReadCloser, domain.ObjectRecord, error) {

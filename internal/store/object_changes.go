@@ -37,7 +37,9 @@ type ObjectChange struct {
 	RemoveVersion  *domain.ObjectRecord
 	RefreshVersion *VersionRefresh
 	AddTrash       *domain.TrashRecord
-	RemoveTrash    *domain.TrashRecord
+	// AddReplacedTrash keeps the "null" version a delete replaces.
+	AddReplacedTrash *domain.TrashRecord
+	RemoveTrash      *domain.TrashRecord
 	// ReplicaTargets receive a pending replica of Next.
 	ReplicaTargets []string
 	// IntentID is the write intent of the blob of Next.
@@ -103,8 +105,11 @@ func (s *Store) ApplyObjectChange(ctx context.Context, change ObjectChange) ([]s
 			}
 			released = append(released, *version)
 		}
-		if change.AddTrash != nil {
-			if err := s.insertTrashObject(ctx, tx, *change.AddTrash); err != nil {
+		for _, trash := range []*domain.TrashRecord{change.AddTrash, change.AddReplacedTrash} {
+			if trash == nil {
+				continue
+			}
+			if err := s.insertTrashObject(ctx, tx, *trash); err != nil {
 				return err
 			}
 		}
@@ -168,8 +173,8 @@ func (s *Store) swapCurrentObject(ctx context.Context, tx *sql.Tx, current, next
 	if current == nil {
 		return s.txExpectOne(ctx, tx, ErrGenerationConflict, objectInsert+` ON CONFLICT(bucket, key) DO NOTHING`, objectRow(*next)...)
 	}
-	args := []any{next.ProviderAccountID, next.RemoteBucket, next.RemoteKey, next.Size, next.ContentType, next.ETag, next.ChecksumSHA256, next.ReplicaStatus, next.Generation, next.UpdatedAt.Format(time.RFC3339Nano), next.S3ETag, encodeStringMap(next.Headers)}
-	return s.txExpectOne(ctx, tx, ErrGenerationConflict, `UPDATE objects SET provider_account_id = ?, remote_bucket = ?, remote_key = ?, size = ?, content_type = ?, etag = ?, checksum_sha256 = ?, replica_status = ?, generation = ?, updated_at = ?, s3_etag = ?, headers_json = ? WHERE `+generationMatch, append(args, generationArgs(*current)...)...)
+	args := []any{next.ProviderAccountID, next.RemoteBucket, next.RemoteKey, next.Size, next.ContentType, next.ETag, next.ChecksumSHA256, next.ReplicaStatus, next.Generation, next.UpdatedAt.Format(time.RFC3339Nano), next.S3ETag, encodeStringMap(next.Headers), attributesBlob(*next)}
+	return s.txExpectOne(ctx, tx, ErrGenerationConflict, `UPDATE objects SET provider_account_id = ?, remote_bucket = ?, remote_key = ?, size = ?, content_type = ?, etag = ?, checksum_sha256 = ?, replica_status = ?, generation = ?, updated_at = ?, s3_etag = ?, headers_json = ?, attributes_blob = ? WHERE `+generationMatch, append(args, generationArgs(*current)...)...)
 }
 
 // replaceDependentRows rewrites the rows that belong to the current generation:
@@ -248,14 +253,13 @@ type Relocation struct {
 	RepointVersions bool
 }
 
-// pinClientETag keeps the ETag clients know while content moves between blobs.
-// Rows of older releases show the provider ETag, which the move replaces. The
-// right-hand side reads the row as it was before the update.
-const pinClientETag = `s3_etag = CASE WHEN s3_etag = '' THEN etag ELSE s3_etag END`
-
 // RelocateObject repoints the index only while it still holds From. The content
 // generation is unchanged, so replicas on other providers stay valid. A replica
 // on the destination provider is superseded by the new primary.
+//
+// Moving content keeps the ETag clients know: it is the one computed from the
+// row that was read, which for rows of older releases is not a stored value and
+// must never become a raw provider ETag such as a delivery URL.
 func (s *Store) RelocateObject(ctx context.Context, move Relocation) ([]string, error) {
 	var cleanups []string
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
@@ -263,8 +267,10 @@ func (s *Store) RelocateObject(ctx context.Context, move Relocation) ([]string, 
 			return err
 		}
 		to := move.To
-		args := []any{to.ProviderAccountID, to.RemoteBucket, to.RemoteKey, to.Size, to.ContentType, to.ETag, to.ChecksumSHA256}
-		if err := s.txExpectOne(ctx, tx, ErrGenerationConflict, `UPDATE objects SET provider_account_id = ?, remote_bucket = ?, remote_key = ?, size = ?, content_type = ?, etag = ?, checksum_sha256 = ?, `+pinClientETag+` WHERE `+generationMatch, append(args, generationArgs(move.From)...)...); err != nil {
+		// The destination carries the client attributes of the moved content.
+		to.Headers = move.From.Headers
+		args := []any{to.ProviderAccountID, to.RemoteBucket, to.RemoteKey, to.Size, to.ContentType, to.ETag, to.ChecksumSHA256, move.From.ClientETag(), encodeStringMap(to.Headers), attributesBlob(to)}
+		if err := s.txExpectOne(ctx, tx, ErrGenerationConflict, `UPDATE objects SET provider_account_id = ?, remote_bucket = ?, remote_key = ?, size = ?, content_type = ?, etag = ?, checksum_sha256 = ?, s3_etag = ?, headers_json = ?, attributes_blob = ? WHERE `+generationMatch, append(args, generationArgs(move.From)...)...); err != nil {
 			return err
 		}
 		released, err := s.takeReplicas(ctx, tx, `bucket = ? AND key = ? AND provider_account_id = ?`, to.Bucket, to.Key, to.ProviderAccountID)
@@ -272,9 +278,7 @@ func (s *Store) RelocateObject(ctx context.Context, move Relocation) ([]string, 
 			return err
 		}
 		if move.RepointVersions {
-			from := move.From
-			if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE object_versions SET provider_account_id = ?, remote_bucket = ?, remote_key = ?, etag = ?, `+pinClientETag+` WHERE bucket = ? AND key = ? AND provider_account_id = ? AND remote_bucket = ? AND remote_key = ?`),
-				to.ProviderAccountID, to.RemoteBucket, to.RemoteKey, to.ETag, from.Bucket, from.Key, from.ProviderAccountID, from.RemoteBucket, from.RemoteKey); err != nil {
+			if err := s.repointVersions(ctx, tx, move.From, to); err != nil {
 				return err
 			}
 		}
@@ -285,6 +289,36 @@ func (s *Store) RelocateObject(ctx context.Context, move Relocation) ([]string, 
 		return nil, err
 	}
 	return cleanups, nil
+}
+
+// repointVersions moves the versions stored in the lost blob of from to to,
+// keeping the client ETag each of them has.
+func (s *Store) repointVersions(ctx context.Context, tx *sql.Tx, from, to domain.ObjectRecord) error {
+	const sameVersionBlob = ` WHERE bucket = ? AND key = ? AND provider_account_id = ? AND remote_bucket = ? AND remote_key = ?`
+	location := []any{from.Bucket, from.Key, from.ProviderAccountID, from.RemoteBucket, from.RemoteKey}
+	rows, err := tx.QueryContext(ctx, s.rebind(objectVersionSelect+sameVersionBlob), location...)
+	if err != nil {
+		return err
+	}
+	var versions []domain.ObjectRecord
+	for rows.Next() {
+		version, err := scanObjectVersion(rows)
+		if err != nil {
+			_ = rows.Close()
+			return err
+		}
+		versions = append(versions, version)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, version := range versions {
+		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE object_versions SET provider_account_id = ?, remote_bucket = ?, remote_key = ?, etag = ?, s3_etag = ?`+sameVersionBlob+` AND version_id = ?`),
+			append(append([]any{to.ProviderAccountID, to.RemoteBucket, to.RemoteKey, to.ETag, version.ClientETag()}, location...), version.VersionID)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // lockGeneration takes the row lock of the current object, failing unless it

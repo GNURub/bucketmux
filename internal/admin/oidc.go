@@ -126,7 +126,7 @@ func (a *oidcAuth) callback(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusForbidden, "oidc-claims-invalid", "OIDC subject claim is required")
 		return
 	}
-	if !groupsAllowed(claims.Groups, a.config.AllowedGroups) {
+	if !a.identityAllowed(claims.Groups) {
 		writeProblem(w, http.StatusForbidden, "oidc-group-denied", "OIDC identity does not belong to an allowed group")
 		return
 	}
@@ -148,7 +148,7 @@ func (a *oidcAuth) authorized(r *http.Request) bool {
 		return false
 	}
 	var session oidcSession
-	return a.readEncryptedCookie(r, oidcSessionCookie, &session) == nil && session.Subject != "" && session.Expires.After(time.Now().UTC()) && groupsAllowed(session.Groups, a.config.AllowedGroups)
+	return a.readEncryptedCookie(r, oidcSessionCookie, &session) == nil && session.Subject != "" && session.Expires.After(time.Now().UTC()) && a.identityAllowed(session.Groups)
 }
 
 func (a *oidcAuth) logout(w http.ResponseWriter, r *http.Request) {
@@ -193,16 +193,12 @@ func requestIsHTTPS(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
-func groupsAllowed(identityGroups, allowedGroups []string) bool {
-	if len(allowedGroups) == 0 {
-		return true
-	}
-	for _, group := range identityGroups {
-		if slices.Contains(allowedGroups, group) {
-			return true
-		}
-	}
-	return false
+// identityAllowed reports whether an identity of the issuer may administer.
+// Without allow_any_user, only members of an allowed group may.
+func (a *oidcAuth) identityAllowed(groups []string) bool {
+	return a.config.AllowAnyUser || slices.ContainsFunc(groups, func(group string) bool {
+		return strings.TrimSpace(group) != "" && slices.Contains(a.config.AllowedGroups, group)
+	})
 }
 
 func secureRandom(size int) string {

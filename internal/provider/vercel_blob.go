@@ -137,7 +137,7 @@ func (a *VercelBlobAdapter) upload(account domain.ProviderAccount, op string, re
 func (a *VercelBlobAdapter) control(account domain.ProviderAccount, op string, req *http.Request, result any) error {
 	ctx, cancel := controlContext(req.Context(), account)
 	defer cancel()
-	res, err := a.client.Do(req.WithContext(ctx))
+	res, err := do(a.client, req.WithContext(ctx), account)
 	if err != nil {
 		return &Error{Op: op, Kind: FailureUnavailable, Err: err}
 	}
@@ -323,26 +323,54 @@ func (a *VercelBlobAdapter) Health(ctx context.Context, account domain.ProviderA
 	if vercelBlobToken(account) == "" {
 		return degraded(account, started, "Vercel Blob read-write token is empty")
 	}
-	if _, err := vercelBlobAccess(account); err != nil {
+	access, err := vercelBlobAccess(account)
+	if err != nil {
 		return unhealthy(account, started, "%s", err.Error())
 	}
 	req, err := a.apiRequest(ctx, account, http.MethodGet, "/", url.Values{"limit": {"1"}}, nil)
 	if err != nil {
 		return unhealthy(account, started, "%s", err.Error())
 	}
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return unhealthy(account, started, "Vercel Blob list probe failed: %v", err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	switch {
 	case res.StatusCode >= 200 && res.StatusCode < 300:
+		if store := vercelListedAccess(res.Body); store != "" && store != access {
+			return unhealthy(account, started, "the Blob store is %s but this account uploads %s blobs, which Vercel refuses; set settings.access to %s", store, access, store)
+		}
 		return healthy(account, started, "Vercel Blob API responded")
 	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
 		return unhealthy(account, started, "Vercel Blob token rejected: status=%d", res.StatusCode)
 	default:
 		return degraded(account, started, fmt.Sprintf("unexpected Vercel Blob API status=%d", res.StatusCode))
 	}
+}
+
+// vercelListedAccess reads the access of the store from the delivery host of a
+// listed blob. It is empty when the listing does not tell, as for an empty
+// store.
+func vercelListedAccess(body io.Reader) string {
+	var listing struct {
+		Blobs []struct {
+			URL string `json:"url"`
+		} `json:"blobs"`
+	}
+	if err := json.NewDecoder(io.LimitReader(body, 1<<20)).Decode(&listing); err != nil || len(listing.Blobs) == 0 {
+		return ""
+	}
+	parsed, err := url.Parse(listing.Blobs[0].URL)
+	if err != nil {
+		return ""
+	}
+	for _, access := range []string{vercelAccessPrivate, vercelAccessPublic} {
+		if strings.HasSuffix(strings.ToLower(parsed.Hostname()), "."+access+vercelBlobHostSuffix) {
+			return access
+		}
+	}
+	return ""
 }
 
 type vercelBlobPutResponse struct {
@@ -376,7 +404,7 @@ func vercelBlobAPIURL(account domain.ProviderAccount, suffix string) (*url.URL, 
 	}
 	parsed, err := url.Parse(base)
 	if err != nil {
-		return nil, fmt.Errorf("parse vercel blob api url: %w", err)
+		return nil, redactError(fmt.Errorf("parse vercel blob api url: %w", err))
 	}
 	if suffix != "" && suffix != "/" {
 		parsed.Path = strings.TrimRight(parsed.Path, "/") + suffix
@@ -409,7 +437,7 @@ func vercelBlobReadTargets(account domain.ProviderAccount, pathname string) ([]v
 	if base := strings.TrimSpace(account.Settings["blob_base_url"]); base != "" {
 		parsed, err := url.Parse(strings.TrimRight(base, "/") + "/" + escapeBlobPath(pathname))
 		if err != nil {
-			return nil, fmt.Errorf("parse vercel blob base url: %w", err)
+			return nil, redactError(fmt.Errorf("parse vercel blob base url: %w", err))
 		}
 		allowed := vercelTokenAllowed(account, parsed)
 		if configured == vercelAccessPrivate {

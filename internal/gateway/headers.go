@@ -20,6 +20,19 @@ const s3TimeFormat = "2006-01-02T15:04:05.000Z"
 
 func s3Time(at time.Time) string { return at.UTC().Truncate(time.Second).Format(s3TimeFormat) }
 
+// objectContentPolicy keeps a browser from running anything an uploader put in
+// an object: its bytes and content type are theirs, and it may share the origin
+// of the admin UI. A sandboxed document runs no script and has an opaque origin.
+// Images, media and downloads keep working.
+const objectContentPolicy = "sandbox allow-downloads"
+
+// sandboxResponse applies to every S3 response. No request parameter or stored
+// header can replace these two.
+func sandboxResponse(header http.Header) {
+	header.Set("Content-Security-Policy", objectContentPolicy)
+	header.Set("X-Content-Type-Options", "nosniff")
+}
+
 // storedHeaders collects the standard headers of a write from get, which looks
 // a canonical header name up.
 func storedHeaders(get func(string) []string) map[string]string {

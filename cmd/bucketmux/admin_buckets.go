@@ -153,7 +153,8 @@ func (c *adminCLI) saveBucket(ctx context.Context, args []string, edit bool) err
 	for flagName := range changed {
 		current[values[flagName].field] = values[flagName].value
 	}
-	// The JSON API does not enforce this, unlike the admin UI form.
+	// The server refuses object lock without versioning, so enabling the lock
+	// also enables versioning, as the admin UI form does.
 	if current["object_lock_enabled"] == true {
 		if changed["versioning"] && !*versioning {
 			return errors.New("object lock requires versioning")

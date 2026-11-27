@@ -19,6 +19,20 @@ func (s *Store) CreateBucket(ctx context.Context, b domain.Bucket) (bool, error)
 	return s.execOne(ctx, bucketInsert+` ON CONFLICT(name) DO NOTHING`, args...)
 }
 
+// UpdateBucket changes the settings of an existing bucket and never creates one.
+// It reports false when the bucket is gone, or when the change would disable an
+// object lock that was enabled meanwhile.
+func (s *Store) UpdateBucket(ctx context.Context, b domain.Bucket) (bool, error) {
+	args, err := bucketRow(b)
+	if err != nil {
+		return false, err
+	}
+	// bucketRow orders the columns of bucketInsert: the name, the settings,
+	// created_at and updated_at.
+	settings := append(append([]any{}, args[1:10]...), args[11], b.Name, boolToInt(b.ObjectLockEnabled))
+	return s.execOne(ctx, `UPDATE buckets SET replication_enabled = ?, replication_provider_ids_json = ?, versioning_enabled = ?, trash_enabled = ?, trash_retention_days = ?, object_lock_enabled = ?, default_retention_mode = ?, default_retention_days = ?, lifecycle_rules_json = ?, updated_at = ? WHERE name = ? AND (object_lock_enabled = 0 OR CAST(? AS INTEGER) = 1)`, settings...)
+}
+
 const bucketInsert = `
 INSERT INTO buckets (name, replication_enabled, replication_provider_ids_json, versioning_enabled, trash_enabled, trash_retention_days, object_lock_enabled, default_retention_mode, default_retention_days, lifecycle_rules_json, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`

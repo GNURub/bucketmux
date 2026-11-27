@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"github.com/gnurub/bucketmux/internal/store/storetest"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -116,9 +117,7 @@ func TestEmbeddingAdminAPIListsWithoutValuesAndSearches(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 	object := domain.ObjectRecord{Bucket: "images", Key: "faces/alice.jpg", ProviderAccountID: "local-test", RemoteBucket: "images", RemoteKey: "faces/alice.jpg", Size: 3, ChecksumSHA256: "alice"}
-	if err := handler.svc.Store.PutObject(ctx, object); err != nil {
-		t.Fatal(err)
-	}
+	storetest.IndexObject(t, handler.svc.Store, object)
 	object, err := handler.svc.Store.GetObject(ctx, object.Bucket, object.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -161,9 +160,7 @@ func TestEmbeddingAdminAPIImportsOnlyCurrentObjectGeneration(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 	object := domain.ObjectRecord{Bucket: "images", Key: "semantic/cat.jpg", ProviderAccountID: "local-test", RemoteBucket: "images", RemoteKey: "semantic/cat.jpg", Size: 3, ChecksumSHA256: "generation-one"}
-	if err := handler.svc.Store.PutObject(ctx, object); err != nil {
-		t.Fatal(err)
-	}
+	storetest.IndexObject(t, handler.svc.Store, object)
 	object, err := handler.svc.Store.GetObject(ctx, object.Bucket, object.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -191,9 +188,7 @@ func TestEmbeddingAdminAPIImportsOnlyCurrentObjectGeneration(t *testing.T) {
 	}
 	object.ChecksumSHA256 = "generation-two"
 	object.UpdatedAt = time.Now().UTC().Add(time.Second)
-	if err := handler.svc.Store.PutObject(ctx, object); err != nil {
-		t.Fatal(err)
-	}
+	storetest.IndexObject(t, handler.svc.Store, object)
 	req = httptest.NewRequest(http.MethodPost, "/admin/api/embeddings", bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
 	req.SetBasicAuth("admin", "change-me")

@@ -46,12 +46,13 @@
 
 ## ANTI-PATTERNS
 
+- Do not write unversioned content or delete without versioning without replacing the stored `null` version (`replacedNullVersion`).
 - Do not call `Adapter.Delete` outside the blob cleanup path, and never write to an existing physical key.
-- Do not use the upserts `Store.PutObject`, `PutObjectAttributes` or `UpsertObjectReplica` for lifecycle or background changes.
+- Do not add unconditional index writes. Tests of other packages build fixtures with `store/storetest`.
 - Do not bypass `Service` from HTTP handlers for business operations unless the handler is intentionally doing store-only admin reads.
 - Do not store plaintext provider secrets or hook headers; preserve encryption via `Secrets`.
 - Do not add background work without cancellation, `workerWG`, and lease semantics.
-- Do not make move migrations without exact `MigrationMoveConfirmationPhrase` = `Migrar permanentemente`.
+- Do not make move migrations without exact `MigrationMoveConfirmationPhrase` = `Migrate permanently`.
 - Do not assume local temp state is shared across replicas.
 
 ## TESTING NOTES

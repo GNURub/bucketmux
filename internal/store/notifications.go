@@ -20,6 +20,11 @@ func (s *Store) ReplaceBucketNotifications(ctx context.Context, bucket string, n
 			return err
 		}
 	}
+	if len(notifications) > 0 {
+		if err := s.requireBucket(ctx, tx, bucket); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 

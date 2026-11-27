@@ -445,12 +445,18 @@ const (
 	permissionPutRetention     = "s3:PutObjectRetention"
 	permissionPutLegalHold     = "s3:PutObjectLegalHold"
 	permissionDeleteBucket     = "s3:DeleteBucket"
-	permissionListUploads      = "s3:ListBucketMultipartUploads"
+	permissionPutVersioning    = "s3:PutBucketVersioning"
+	permissionPutObjectLock    = "s3:PutBucketObjectLockConfiguration"
+	// permissionPutNotification replaces every event destination of a bucket.
+	permissionPutNotification = "s3:PutBucketNotification"
+	permissionListUploads     = "s3:ListBucketMultipartUploads"
 )
 
 // explicitPermissions are granted only by a permission list that names them,
 // directly or with a wildcard, and to administrators.
-var explicitPermissions = []string{permissionBypassGovernance, permissionPutRetention, permissionPutLegalHold, permissionDeleteBucket}
+// Suspending versioning makes later writes destructive, object lock can never
+// be disabled and a notification change drops the destinations it omits.
+var explicitPermissions = []string{permissionBypassGovernance, permissionPutRetention, permissionPutLegalHold, permissionDeleteBucket, permissionPutVersioning, permissionPutObjectLock, permissionPutNotification}
 
 // seesBucket reports whether ListBuckets may reveal a bucket to the principal.
 func (p Principal) seesBucket(bucket string) bool {

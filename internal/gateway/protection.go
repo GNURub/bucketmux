@@ -9,6 +9,7 @@ import (
 
 	"github.com/gnurub/bucketmux/internal/app"
 	"github.com/gnurub/bucketmux/internal/domain"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 type versioningConfiguration struct {
@@ -141,6 +142,10 @@ func (h *Handler) putBucketObjectLock(w http.ResponseWriter, r *http.Request, bu
 }
 
 func writeBucketSaveError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNoSuchBucket) {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		return
+	}
 	if errors.Is(err, app.ErrInvalidBucketState) {
 		writeS3Error(w, http.StatusConflict, "InvalidBucketState", err.Error())
 		return

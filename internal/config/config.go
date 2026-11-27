@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -33,6 +35,13 @@ type ServerConfig struct {
 	MaxUploadBytes        int64  `yaml:"max_upload_bytes"`
 	MaxMultipartPartBytes int64  `yaml:"max_multipart_part_bytes"`
 	MaxAdminBodyBytes     int64  `yaml:"max_admin_body_bytes"`
+	// MultipartUploadTTLHours is how long a multipart upload without activity
+	// keeps its staged parts. Zero means 168 (seven days); a negative value
+	// keeps uploads until they are completed or aborted.
+	MultipartUploadTTLHours int `yaml:"multipart_upload_ttl_hours"`
+	// AllowInsecureCredentials accepts the published example credentials on an
+	// address other than loopback.
+	AllowInsecureCredentials bool `yaml:"allow_insecure_credentials"`
 }
 
 type StoreConfig struct {
@@ -97,7 +106,10 @@ type OIDCConfig struct {
 	RedirectURL   string   `yaml:"redirect_url"`
 	Scopes        []string `yaml:"scopes"`
 	AllowedGroups []string `yaml:"allowed_groups"`
-	SessionHours  int      `yaml:"session_hours"`
+	// AllowAnyUser makes every identity of the issuer an administrator. It is
+	// required when AllowedGroups is empty.
+	AllowAnyUser bool `yaml:"allow_any_user"`
+	SessionHours int  `yaml:"session_hours"`
 }
 
 type WASMPluginConfig struct {
@@ -268,6 +280,12 @@ func (c Config) Validate() error {
 			}
 		}
 	}
+	if err := c.refusePublishedCredentials(); err != nil {
+		return err
+	}
+	if c.Admin.Enabled && c.Admin.OIDC.Enabled && !c.Admin.OIDC.AllowAnyUser && !slices.ContainsFunc(c.Admin.OIDC.AllowedGroups, func(group string) bool { return strings.TrimSpace(group) != "" }) {
+		return errors.New("admin.oidc.allowed_groups (ADMIN_OIDC_ALLOWED_GROUPS) is empty, which would make every identity of the issuer an administrator; list the allowed groups, or set admin.oidc.allow_any_user (ADMIN_OIDC_ALLOW_ANY_USER=true) if that is intended")
+	}
 	for _, p := range c.Providers {
 		if p.ID == "" || p.Kind == "" || p.Bucket == "" {
 			return fmt.Errorf("provider %q must define id, kind and bucket", p.Name)
@@ -295,6 +313,38 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// refusePublishedCredentials rejects the credentials of the example files of
+// this repository unless only this host can reach the server.
+func (c Config) refusePublishedCredentials() error {
+	if c.Server.AllowInsecureCredentials || loopbackOnly(c.Server.Addr) {
+		return nil
+	}
+	var published []string
+	if slices.Contains([]string{"change-me-use-a-long-random-secret", "replace-with-a-long-random-secret", "change-me-use-MASTER_KEY-env"}, c.Server.MasterKey) {
+		published = append(published, "server.master_key (MASTER_KEY)")
+	}
+	if c.S3.SecretKey == "local-secret-key" {
+		published = append(published, "s3.secret_key (S3_SECRET_KEY)")
+	}
+	if c.Admin.Enabled && c.Admin.Password == "change-me" {
+		published = append(published, "admin.password (ADMIN_PASSWORD)")
+	}
+	if len(published) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s still hold published example values and server.addr %q is reachable from other hosts; set private values, listen on a loopback address, or set server.allow_insecure_credentials (ALLOW_INSECURE_CREDENTIALS=true) for development. Provider secrets are encrypted with MASTER_KEY: if this installation already stores them under an example master key, changing it makes them unreadable, so keep it with the opt out until you have entered them again under a new key", strings.Join(published, ", "), c.Server.Addr)
+}
+
+// loopbackOnly reports whether a listen address accepts only local connections.
+func loopbackOnly(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return strings.EqualFold(host, "localhost") || ip != nil && ip.IsLoopback()
+}
+
 func (c *Config) Normalize() {
 	if c.Server.DataDir == "" {
 		c.Server.DataDir = "/data"
@@ -310,6 +360,9 @@ func (c *Config) Normalize() {
 	}
 	if c.Server.MaxAdminBodyBytes == 0 {
 		c.Server.MaxAdminBodyBytes = 1 << 20
+	}
+	if c.Server.MultipartUploadTTLHours == 0 {
+		c.Server.MultipartUploadTTLHours = 168
 	}
 	if c.WASMPlugins.MaxModuleBytes == 0 {
 		c.WASMPlugins.MaxModuleBytes = 16 << 20
@@ -404,6 +457,10 @@ func applyEnv(c *Config) {
 	setInt64(&c.Server.MaxUploadBytes, "MAX_UPLOAD_BYTES")
 	setInt64(&c.Server.MaxMultipartPartBytes, "MAX_MULTIPART_PART_BYTES")
 	setInt64(&c.Server.MaxAdminBodyBytes, "MAX_ADMIN_BODY_BYTES")
+	setInt(&c.Server.MultipartUploadTTLHours, "MULTIPART_UPLOAD_TTL_HOURS")
+	if value := strings.TrimSpace(os.Getenv("ALLOW_INSECURE_CREDENTIALS")); value != "" {
+		c.Server.AllowInsecureCredentials, _ = strconv.ParseBool(value)
+	}
 	setString(&c.Store.Kind, "STORE_KIND")
 	setString(&c.Store.SQLite.Path, "SQLITE_PATH")
 	setInt(&c.Store.SQLite.MaxOpenConns, "SQLITE_MAX_OPEN_CONNS")
@@ -447,6 +504,9 @@ func applyEnv(c *Config) {
 	}
 	if value := strings.TrimSpace(os.Getenv("ADMIN_OIDC_ALLOWED_GROUPS")); value != "" {
 		c.Admin.OIDC.AllowedGroups = splitCSV(value)
+	}
+	if value := strings.TrimSpace(os.Getenv("ADMIN_OIDC_ALLOW_ANY_USER")); value != "" {
+		c.Admin.OIDC.AllowAnyUser, _ = strconv.ParseBool(value)
 	}
 	if v := strings.TrimSpace(os.Getenv("ADMIN_ENABLED")); v != "" {
 		parsed, err := strconv.ParseBool(v)

@@ -10,12 +10,6 @@ import (
 	"github.com/gnurub/bucketmux/internal/domain"
 )
 
-func (s *Store) PutObjectVersion(ctx context.Context, object domain.ObjectRecord) error {
-	query, args := objectVersionInsert(object)
-	_, err := s.exec(ctx, query, args...)
-	return err
-}
-
 func (s *Store) insertObjectVersion(ctx context.Context, tx *sql.Tx, object domain.ObjectRecord) error {
 	query, args := objectVersionInsert(object)
 	_, err := tx.ExecContext(ctx, s.rebind(query), args...)
@@ -87,12 +81,6 @@ func scanObjectVersion(row scanner) (domain.ObjectRecord, error) {
 	object.UpdatedAt = object.CreatedAt
 	object.ReplicaStatus = "none"
 	return object, nil
-}
-
-func (s *Store) PutTrashObject(ctx context.Context, trash domain.TrashRecord) error {
-	query, args := trashObjectInsert(trash)
-	_, err := s.exec(ctx, query, args...)
-	return err
 }
 
 func (s *Store) insertTrashObject(ctx context.Context, tx *sql.Tx, trash domain.TrashRecord) error {
@@ -169,11 +157,6 @@ func (s *Store) listTrash(ctx context.Context, clause string, args ...any) ([]do
 		result = append(result, trash)
 	}
 	return result, rows.Err()
-}
-
-func (s *Store) DeleteTrashObject(ctx context.Context, id string) error {
-	_, err := s.exec(ctx, `DELETE FROM trash_objects WHERE id = ?`, id)
-	return err
 }
 
 const trashObjectSelect = `SELECT id, bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, metadata_json, tags_json, deleted_at, purge_after, s3_etag, headers_json FROM trash_objects`

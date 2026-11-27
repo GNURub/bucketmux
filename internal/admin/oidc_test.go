@@ -78,3 +78,16 @@ func TestOIDCEncryptedSessionAndGroupAuthorization(t *testing.T) {
 		t.Fatal("unexpected authorization for disallowed OIDC group")
 	}
 }
+
+func TestOIDCDeniesEveryoneWithoutAnAllowlist(t *testing.T) {
+	secrets, _ := secretcrypto.NewSecretBox("oidc-session-master")
+	request := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	response := httptest.NewRecorder()
+	if err := newOIDCAuth(config.OIDCConfig{Enabled: true}, secrets).setEncryptedCookie(response, request, oidcSessionCookie, oidcSession{Subject: "anyone", Expires: time.Now().UTC().Add(time.Hour)}, "/admin", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	request.AddCookie(response.Result().Cookies()[0])
+	if newOIDCAuth(config.OIDCConfig{Enabled: true}, secrets).authorized(request) {
+		t.Fatal("an identity was authorized without any allowlist")
+	}
+}

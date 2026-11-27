@@ -71,7 +71,7 @@ func validateProviderSettings(kind domain.ProviderKind, settings map[string]stri
 	if err != nil {
 		return err
 	}
-	for _, key := range []string{"max_object_size_bytes", "min_free_bytes", "quota_margin_bytes", "monthly_upload_quota_bytes", "multipart_threshold_bytes", "request_timeout_seconds", "stall_timeout_seconds"} {
+	for _, key := range []string{"max_object_size_bytes", "min_free_bytes", "quota_margin_bytes", "monthly_upload_quota_bytes", "multipart_threshold_bytes", "request_timeout_seconds", "response_header_timeout_seconds", "stall_timeout_seconds"} {
 		value := strings.TrimSpace(settings[key])
 		if value == "" {
 			continue

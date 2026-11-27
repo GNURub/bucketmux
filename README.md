@@ -237,6 +237,18 @@ Edit `config.yaml` and set at least:
 - admin credentials if admin is enabled
 - providers
 
+The credentials in the example files are public. Unless `server.addr` is a
+loopback address, BucketMux refuses to start with the example master keys, the
+S3 secret `local-secret-key` or the admin password `change-me`. For throwaway
+development only, `server.allow_insecure_credentials: true` (or
+`ALLOW_INSECURE_CREDENTIALS=true`) opts out. The `replace-with-...` values in the
+commands below are placeholders too: substitute your own.
+
+**Existing installations:** if provider secrets are already stored under an
+example `MASTER_KEY`, changing the key makes them unreadable. Keep it together
+with the opt-out, change the key, enter every provider secret and hook header
+again, then remove the opt-out.
+
 ### 2. Run locally
 
 ```bash
@@ -251,7 +263,8 @@ Or use the Makefile:
 make run-local
 ```
 
-The server listens on `http://localhost:8080` by default.
+`config.local.yaml` listens on `http://127.0.0.1:8089` only, because its
+credentials are public. Other configurations listen on `:8080` by default.
 
 ### 3. Run with Docker
 
@@ -262,7 +275,7 @@ docker run --rm -p 8080:8080 \
   -v "$PWD/data:/data" \
   -v "$PWD/config.yaml:/config/config.yaml:ro" \
   -e CONFIG_PATH=/config/config.yaml \
-  -e MASTER_KEY="replace-with-a-long-random-secret" \
+  -e MASTER_KEY="<your-long-random-master-key>" \
   -e S3_ACCESS_KEY="replace-with-a-unique-access-key" \
   -e S3_SECRET_KEY="replace-with-a-long-random-secret-key" \
   bucketmux
@@ -280,7 +293,7 @@ BucketMux ships with two compose examples.
 Single instance with the SQLite backend (powered by Turso) and a local-disk provider:
 
 ```bash
-BUCKETMUX_MASTER_KEY="replace-with-a-long-random-secret" \
+BUCKETMUX_MASTER_KEY="<your-long-random-master-key>" \
 BUCKETMUX_S3_ACCESS_KEY="replace-with-a-unique-access-key" \
 BUCKETMUX_S3_SECRET_KEY="replace-with-a-long-random-secret-key" \
 BUCKETMUX_ADMIN_USER="admin" \
@@ -297,7 +310,7 @@ http://localhost:8080/admin
 Multi-instance example with two BucketMux replicas, shared Postgres state and an Nginx reverse proxy:
 
 ```bash
-BUCKETMUX_MASTER_KEY="replace-with-a-long-random-secret" \
+BUCKETMUX_MASTER_KEY="<your-long-random-master-key>" \
 BUCKETMUX_S3_ACCESS_KEY="replace-with-a-unique-access-key" \
 BUCKETMUX_S3_SECRET_KEY="replace-with-a-long-random-secret-key" \
 BUCKETMUX_ADMIN_USER="admin" \
@@ -329,7 +342,8 @@ Minimal local configuration:
 
 ```yaml
 server:
-  addr: ":8080"
+  # These credentials are public, so this sample only starts on loopback.
+  addr: "127.0.0.1:8080"
   data_dir: "/data"
   master_key: "change-me-use-a-long-random-secret"
 
@@ -371,6 +385,12 @@ providers:
       min_free_bytes: "0"
 ```
 
+A restart applies the file again. A provider without `secret_key` keeps the
+stored secret, and a Vercel Blob provider without `settings.access` keeps the
+stored access. A bucket without `replication_provider_ids` keeps the targets set
+through the admin API; an explicit empty list (`replication_provider_ids: []`)
+clears them. Omitted protection fields are kept as well.
+
 ### Environment overrides
 
 Common environment variables:
@@ -384,6 +404,8 @@ Common environment variables:
 | `MAX_UPLOAD_BYTES` | Maximum complete object size. Defaults to 5 GiB. |
 | `MAX_MULTIPART_PART_BYTES` | Maximum staged multipart part size. Defaults to 512 MiB. |
 | `MAX_ADMIN_BODY_BYTES` | Maximum non-upload admin mutation body. Defaults to 1 MiB. |
+| `MULTIPART_UPLOAD_TTL_HOURS` | Remove multipart uploads without activity for this long (`server.multipart_upload_ttl_hours`). Defaults to 168; negative values disable it. |
+| `ALLOW_INSECURE_CREDENTIALS` | Accept the published example credentials off loopback. Development only. |
 | `PUBLIC_BASE_URL` | External base URL used when the admin generates public presigned links behind a reverse proxy. |
 | `MASTER_KEY` | Secret used to encrypt stored provider credentials. |
 | `S3_ACCESS_KEY` | Gateway access key. |
@@ -397,7 +419,8 @@ Common environment variables:
 | `ADMIN_OIDC_CLIENT_ID` | OIDC client ID. |
 | `ADMIN_OIDC_CLIENT_SECRET` | OIDC client secret. |
 | `ADMIN_OIDC_REDIRECT_URL` | Absolute `/admin/oidc/callback` URL registered with the identity provider. |
-| `ADMIN_OIDC_ALLOWED_GROUPS` | Optional comma-separated group allowlist. |
+| `ADMIN_OIDC_ALLOWED_GROUPS` | Comma-separated group allowlist. Required unless `ADMIN_OIDC_ALLOW_ANY_USER` is set. |
+| `ADMIN_OIDC_ALLOW_ANY_USER` | Make **every** identity of the issuer an administrator (`admin.oidc.allow_any_user`). |
 | `ADMIN_OIDC_SESSION_HOURS` | Encrypted admin session duration. Defaults to 8 hours. |
 | `STORE_KIND` | `sqlite` or `postgres`. The `sqlite` backend is executed by Turso Database. |
 | `SQLITE_PATH` | Embedded SQLite-compatible database path. Existing SQLite files are supported. |
@@ -456,7 +479,8 @@ Provider `settings` can define optional routing policies:
 | `multipart_threshold_bytes` | `s3-compatible`, `azure-blob`, `vercel-blob` | Upload larger objects in parts. Defaults: 100 MiB, 256 MiB (blocks) and 100 MiB. |
 | `multipart_part_size_bytes` | the same | Part size, 5 MiB to 4000 MiB. Defaults: 16 MiB, 16 MiB and 8 MiB. It grows automatically to stay within the provider's part count. |
 | `request_timeout_seconds` | remote providers | Deadline of requests without object content (default 60). Completing an S3 multipart upload gets five times as long. |
-| `stall_timeout_seconds` | remote providers | Cancel an object transfer that makes no progress for this long (default 120). The total duration of a transfer is not limited, and a slow client does not count. The wait for response headers after a request is sent is limited to two minutes. |
+| `response_header_timeout_seconds` | remote providers | How long a `GET` or `HEAD` may wait for response headers, connecting included (default 20), before a replica is tried. It does not limit reading the body or any write. |
+| `stall_timeout_seconds` | remote providers | Cancel an object transfer that makes no progress for this long (default 120). The total duration of a transfer is not limited, and a slow client does not count. For uploads, the wait for response headers after the body is sent is limited to two minutes. |
 
 Parts are streamed one after another and not buffered in memory. All parts but
 the last are equally sized, which Cloudflare R2 requires. A failed S3 upload is
@@ -567,7 +591,7 @@ Notes:
 - `settings.access` is `private` (default) or `public`. Other values are refused.
 - BucketMux sends `x-api-version: 13`, `x-vercel-blob-store-id`, `x-vercel-blob-access`, `x-allow-overwrite: 1`, and `x-content-length` for uploads, and uses the `/mpu` endpoint for large files.
 - The token is only sent to `https://*.blob.vercel-storage.com` and to the origin of a configured API endpoint. A `settings.blob_base_url` elsewhere is read without it, and is refused for `access: private`.
-- **Upgrading:** earlier releases treated a missing `access` as `public`. **If your store is public, set `access: "public"` before upgrading**, otherwise Vercel rejects new uploads (this rejection does not fail over to another provider, and the provider health test does not detect it). Existing blobs stay readable: while `access` is unset, reads try the private store host and then the public one. In the admin UI the access field now defaults to `private`; check it when you save an existing account again.
+- **Upgrading:** earlier releases treated a missing `access` as `public`. The first start of this release writes `access: "public"`, once, into every Vercel account **already in the database** that has none; accounts created afterwards are private. A provider declared only in YAML that is not in the database yet is new, so set `access` in the file. An update that omits `access` (YAML, admin API or the "keep current" form option) keeps the stored value. The provider health test reports a store whose access differs from the configured one when the store holds at least one blob; an empty store cannot be checked, and a refused upload does not fail over to another provider.
 - Vercel Blob pathnames use `/` as folder delimiters and are limited to safe, non-traversing paths.
 
 ---
@@ -609,7 +633,7 @@ The admin object listing also returns `remoteBucket` and `remoteKey` for current
 - Existing blobs are **not moved or renamed**. Their stored remote bucket and key keep working for reads, versions, trash, replicas and deletes. They switch to the new layout when overwritten.
 - Data that older releases had already lost or merged (for example `a` and `a/` sharing one local file) cannot be recovered. BucketMux keeps such a shared blob until its last reference is gone.
 - Older `s3-compatible` or `azure-blob` rows whose key resolves outside the remote bucket (through `..`) are now rejected instead of being read or deleted outside it.
-- **Stop every replica before upgrading.** Running old and new versions against one database is unsafe.
+- **Stop every replica before upgrading, then start the new version.** Rolling upgrades are not supported: running old and new versions against one database is unsafe, even briefly. An older replica writes neither client ETags, stored headers nor generations, deletes blobs without checking newer references and ignores object protection added since. If one does overwrite an object, this release ignores the client ETag and headers left over from the earlier content, but that does not make a mixed deployment safe.
 - **Downgrading is not supported.** Older releases cannot resolve new local blobs, delete blobs without checking the new references, ignore pending cleanups and do not maintain object generations. Take a database backup (and a consistent copy of local provider data) before upgrading, and restore both to go back. Objects written after the upgrade are lost by such a restore.
 
 ---
@@ -854,6 +878,15 @@ combination, like an unknown ID, returns `404 NoSuchUpload`.
 A mismatch returns `BadDigest` (`InvalidRequest` for the size) and keeps the upload. Other algorithms return `501 NotImplemented`.
 
 Multipart parts are staged under `server.multipart_staging_dir` before completion. It defaults to `${server.data_dir}/multipart`. Size the filesystem for concurrent uploads and mount the same directory on every replica.
+
+The staged parts of one upload may hold at most `max_upload_bytes` in total
+(`EntityTooLarge` beyond that; replacing a part counts only its new size). An
+upload without activity for `server.multipart_upload_ttl_hours` (default 168) is
+removed with its parts, after which it answers `NoSuchUpload`. A part that is
+still arriving and a running completion count as activity. Every replica runs
+the cleanup and the database decides each removal. Staging directories named
+like an upload that no longer exists are removed once they are as old. Do not
+share a staging directory between deployments with different databases.
 
 ---
 
@@ -1219,6 +1252,17 @@ Recommended baseline:
 - back up the database,
 - rotate provider credentials when needed.
 
+Uploaders choose the bytes and content type of an object, and objects can share
+the origin of the admin UI. Every S3 response therefore carries
+`Content-Security-Policy: sandbox allow-downloads` and
+`X-Content-Type-Options: nosniff`: HTML or SVG objects run no script. Images,
+audio, video and downloads keep working, but browser features that need scripts
+or the object's origin do not, including some built-in PDF viewers and static
+websites served from the gateway. Admin OIDC login requires
+`admin.oidc.allowed_groups`, or `admin.oidc.allow_any_user: true` to trust every
+identity of the issuer. Provider errors and health messages are redacted so that
+they do not carry the credentials of provider URLs.
+
 BucketMux limits gateway uploads, multipart parts and admin mutation bodies; rejects cross-site admin mutations; uses constant-time Basic Auth comparison; and emits restrictive browser security headers. The production Nginx example also applies request and connection limits. These controls do not replace TLS, network isolation or external abuse monitoring.
 
 SigV4 requests, both header-signed and presigned, must sign `host` and every
@@ -1246,7 +1290,8 @@ Changing bucket settings needs its own permission:
 |---|---|
 | Create a bucket | `s3:CreateBucket` |
 | `PUT ?versioning` | `s3:PutBucketVersioning` |
-| `PUT ?object-lock` | `s3:PutBucketObjectLockConfiguration` |
+| `PUT ?object-lock`, or `CreateBucket` with `x-amz-bucket-object-lock-enabled: true` | `s3:PutBucketObjectLockConfiguration` |
+| `PUT ?notification` | `s3:PutBucketNotification` |
 | `DeleteBucket` | `s3:DeleteBucket` (the credential's prefix patterns must cover the whole bucket) |
 | `ListMultipartUploads` | `s3:ListBucketMultipartUploads` |
 
@@ -1260,6 +1305,9 @@ that grants them to:
 | Set or **release** a legal hold (`PUT ?legal-hold`, or the legal hold header, `OFF` included) | `s3:PutObjectLegalHold` |
 | Bypass governance retention | `s3:BypassGovernanceRetention` |
 | `DeleteBucket` | `s3:DeleteBucket` |
+| Enable or suspend versioning (later writes in a suspended bucket destroy the `null` version) | `s3:PutBucketVersioning` |
+| Enable Object Lock, which cannot be disabled | `s3:PutBucketObjectLockConfiguration` |
+| Replace the event notification configuration | `s3:PutBucketNotification` |
 
 The root credential, `admin` credentials and the wildcards `*` and `s3:*` keep
 all of them.
@@ -1273,8 +1321,13 @@ all of them.
   `s3:DeleteObject`, `s3:ListBucket`, `s3:ListAllMyBuckets`,
   `s3:ListBucketMultipartUploads` and the new one.
 - A credential whose permission list names only `s3:CreateBucket` can no longer
-  change versioning or Object Lock settings. Add the permissions of the first
-  table if it must.
+  change versioning, Object Lock or notification settings. Add the permissions
+  of the first table if it must.
+- A `read-write` credential with an empty list can no longer change versioning,
+  Object Lock or notifications, nor create a bucket with Object Lock enabled.
+
+Replication and lifecycle rules have no S3 routes; only administrators change
+them. Deleting a specific object version is covered by `s3:DeleteObject`.
 
 ### Object Lock rules
 
@@ -1354,6 +1407,15 @@ database, also across replicas: a write that loses the race fails with
 declared in YAML can be deleted, and is created again, empty, at the next
 start**; remove it from the configuration too.
 
+**Versioning suspended.** As in S3, a write or delete in a bucket without
+versioning replaces the stored `null` version: the earlier `null` content is
+reclaimed (a delete keeps it in the trash when the bucket has one), and a
+protected `null` version refuses the change. Other versions are kept. Unlike S3,
+such a delete adds no `null` delete marker. Databases of earlier releases may
+hold two `null` versions of a key; the current object is then the `null` version
+for every operation and listing, and deleting it by `versionId=null` reveals the
+older one.
+
 **Deletes.** Deleting a missing key returns `204`. Unlike S3, it creates no
 delete marker in a versioned bucket.
 
@@ -1377,8 +1439,15 @@ supported.
   compare ETags with a local MD5 will not match such objects until they are
   rewritten. The SHA-256 checksum is still stored and used for integrity.
 - Objects written by earlier releases have no stored standard headers.
-- Upgrade all replicas together: an older replica does not record S3 ETags or
-  headers, and does not honour bucket deletion.
+- **No rolling upgrades.** Stop every replica, upgrade them all, then start
+  them. An older replica does not record S3 ETags or headers, and does not
+  honour bucket deletion. **Do not downgrade**: restore the database backup
+  taken before the upgrade instead.
+- **Startup checks.** The service now refuses published example credentials off
+  loopback ([Quick start](#quick-start)) and OIDC admin login without an
+  allowlist or `allow_any_user`.
+- **Multipart uploads** older than the expiry without activity are removed soon
+  after the first start. Set `MULTIPART_UPLOAD_TTL_HOURS=-1` to keep them.
 
 ---
 

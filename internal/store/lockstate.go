@@ -83,8 +83,9 @@ func (s *Store) updateVersionAttributes(ctx context.Context, tx *sql.Tx, expecte
 
 // RewriteObjectAttributes lets rewrite change the metadata, tags and lock state
 // of a version: its version row and, while it is current, the current object.
-// An empty versionID names the current object, which may be unversioned. A row
-// that does not apply is nil.
+// An empty versionID names the current object, which may be unversioned. The
+// version "null" names a current object without a version when there is one,
+// and the stored "null" row otherwise. A row that does not apply is nil.
 //
 // Both rows are locked before they are read, so rewrite decides on the committed
 // state of every instance and a stale writer can never release a lock. rewrite
@@ -101,6 +102,16 @@ func (s *Store) RewriteObjectAttributes(ctx context.Context, bucket, key, versio
 			return err
 		}
 		target := versionID
+		if target == "null" && locked > 0 {
+			current, err := s.currentAttributes(ctx, tx, bucket, key)
+			if err != nil {
+				return err
+			}
+			if current != nil && current.VersionID == "" {
+				// The row lock keeps it current until the commit.
+				target, versionID = "", ""
+			}
+		}
 		if target == "" {
 			current, err := s.currentAttributes(ctx, tx, bucket, key)
 			if err != nil {

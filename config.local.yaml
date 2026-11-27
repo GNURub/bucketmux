@@ -1,5 +1,6 @@
 server:
-  addr: ":8089"
+  # Loopback only: the credentials below are public.
+  addr: "127.0.0.1:8089"
   data_dir: "./data"
   multipart_staging_dir: "./data/multipart"
   max_upload_bytes: 5368709120

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"github.com/gnurub/bucketmux/internal/store/storetest"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -143,9 +144,7 @@ func TestLegacyBlobSharedThroughEndpointAliasIsKept(t *testing.T) {
 		{Bucket: "images", Key: "alone", ProviderAccountID: "one", RemoteKey: "alone", Size: 5},
 	} {
 		row.RemoteBucket = "rb"
-		if err := svc.Store.PutObject(t.Context(), row); err != nil {
-			t.Fatal(err)
-		}
+		storetest.IndexObject(t, svc.Store, row)
 	}
 	for _, key := range []string{"photo", "alone"} {
 		if err := svc.DeleteObject(t.Context(), "images", key); err != nil {
@@ -196,9 +195,7 @@ func putLegacyBlob(t *testing.T, svc *Service, adapter *raceAdapter, key, conten
 func TestInventoryDoesNotResurrectABlobDeletedAfterListing(t *testing.T) {
 	svc, _, adapter := newRaceService(t)
 	stored := putLegacyBlob(t, svc, adapter, "photo", "legacy")
-	if err := svc.Store.PutObject(t.Context(), domain.ObjectRecord{Bucket: "images", Key: "photo", ProviderAccountID: "local", RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size}); err != nil {
-		t.Fatal(err)
-	}
+	storetest.IndexObject(t, svc.Store, domain.ObjectRecord{Bucket: "images", Key: "photo", ProviderAccountID: "local", RemoteBucket: stored.RemoteBucket, RemoteKey: stored.RemoteKey, Size: stored.Size})
 	adapter.afterList = func() {
 		if err := svc.DeleteObject(t.Context(), "images", "photo"); err != nil {
 			t.Fatal(err)

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/gnurub/bucketmux/internal/store/storetest"
 	"io"
 	"path/filepath"
 	"slices"
@@ -286,9 +287,7 @@ func TestLifecycleTerminatesWhenPurgingKeepsFailing(t *testing.T) {
 	for i := range 230 {
 		record := domain.ObjectRecord{Bucket: "images", Key: fmt.Sprintf("k%03d", i), ProviderAccountID: "local", RemoteBucket: "storage", RemoteKey: fmt.Sprintf("k%03d", i), Size: 1}
 		// Equal timestamps exercise the id part of the page cursor.
-		if err := svc.Store.PutTrashObject(t.Context(), domain.TrashRecord{ID: fmt.Sprintf("trash-%03d", i), Object: record, DeletedAt: past, PurgeAfter: past}); err != nil {
-			t.Fatal(err)
-		}
+		storetest.AddTrash(t, svc.Store, domain.TrashRecord{ID: fmt.Sprintf("trash-%03d", i), Object: record, DeletedAt: past, PurgeAfter: past})
 	}
 	bucket, err := svc.Store.GetBucket(t.Context(), "images")
 	if err != nil {

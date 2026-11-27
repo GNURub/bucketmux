@@ -310,7 +310,7 @@ func (a *CloudinaryAdapter) destroy(ctx context.Context, account domain.Provider
 		return false, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return false, &Error{Op: op, Kind: FailureUnavailable, Err: err}
 	}
@@ -353,7 +353,7 @@ func (a *CloudinaryAdapter) Health(ctx context.Context, account domain.ProviderA
 		return unhealthy(account, started, "%s", err.Error())
 	}
 	req.SetBasicAuth(account.AccessKey, account.SecretKey)
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return unhealthy(account, started, "cloudinary api probe failed: %v", err)
 	}

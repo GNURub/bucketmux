@@ -26,6 +26,7 @@ func NewHandler(svc *app.Service) *Handler {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = beginS3Response(w, r)
 	setS3CORSHeaders(w, r)
+	sandboxResponse(w.Header())
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -74,10 +75,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.denyRequest(w, r)
 		return
 	}
-	if mode, refused := invalidTaggingHeader(r.Header); refused {
-		writeRequestMode(w, mode)
-		return
-	}
 	if name := unsupportedMutationHeader(r, route.conditionalWrite); name != "" {
 		writeS3Error(w, http.StatusNotImplemented, "NotImplemented", "unsupported header "+name)
 		return
@@ -87,6 +84,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if mode, refused := unsupportedHeaderMode(r.Header); refused {
+		writeRequestMode(w, mode)
+		return
+	}
+	// After hoisting, so that a tag set from a presigned query is checked too.
+	if mode, refused := invalidTagging(r.Header.Values("X-Amz-Tagging")); refused {
 		writeRequestMode(w, mode)
 		return
 	}

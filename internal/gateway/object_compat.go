@@ -317,6 +317,10 @@ func (h *Handler) postObject(w http.ResponseWriter, r *http.Request, bucket stri
 		h.writeObjectError(w, err)
 		return
 	}
+	if mode, refused := invalidTagging([]string{fields["x-amz-tagging"]}); refused {
+		writeRequestMode(w, mode)
+		return
+	}
 	object, err := h.svc.PutObject(r.Context(), domain.PutObjectInput{Bucket: bucket, Key: key, ContentType: contentType, Headers: postHeaders(fields), Metadata: metadata, Tags: parseTaggingHeader(fields["x-amz-tagging"])}, payload)
 	if err != nil {
 		var tooLarge *http.MaxBytesError

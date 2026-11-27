@@ -57,7 +57,7 @@ func (c *adminCLI) listObjects(ctx context.Context, args []string) error {
 	if *limit < 1 || *limit > 1000 {
 		return errors.New("--limit must be between 1 and 1000")
 	}
-	// Listing an unknown bucket makes the server create it.
+	// The server answers 404 for an unknown bucket; checking first names it.
 	if err := c.requireBucket(ctx, *bucket); err != nil {
 		return err
 	}

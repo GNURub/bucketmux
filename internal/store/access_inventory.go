@@ -115,8 +115,7 @@ func (s *Store) CreateInventoryJob(ctx context.Context, job domain.InventoryJob)
 	if job.Status == "" {
 		job.Status = domain.InventoryStatusPending
 	}
-	_, err := s.exec(ctx, `INSERT INTO inventory_jobs (id, provider_account_id, bucket, remote_bucket, prefix, mode, status, discovered_objects, imported_objects, missing_objects, last_error, finished_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.ProviderAccountID, job.Bucket, job.RemoteBucket, job.Prefix, job.Mode, job.Status, job.DiscoveredObjects, job.ImportedObjects, job.MissingObjects, job.LastError, formatOptionalTime(job.FinishedAt), job.CreatedAt.Format(time.RFC3339Nano), job.UpdatedAt.Format(time.RFC3339Nano))
-	return err
+	return s.execInBucket(ctx, job.Bucket, `INSERT INTO inventory_jobs (id, provider_account_id, bucket, remote_bucket, prefix, mode, status, discovered_objects, imported_objects, missing_objects, last_error, finished_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.ProviderAccountID, job.Bucket, job.RemoteBucket, job.Prefix, job.Mode, job.Status, job.DiscoveredObjects, job.ImportedObjects, job.MissingObjects, job.LastError, formatOptionalTime(job.FinishedAt), job.CreatedAt.Format(time.RFC3339Nano), job.UpdatedAt.Format(time.RFC3339Nano))
 }
 
 func (s *Store) ClaimNextInventoryJob(ctx context.Context) (domain.InventoryJob, bool, error) {

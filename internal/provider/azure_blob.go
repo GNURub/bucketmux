@@ -394,7 +394,7 @@ func (a *AzureBlobAdapter) do(req *http.Request, account domain.ProviderAccount)
 	if err := signAzureRequest(req, account); err != nil {
 		return nil, err
 	}
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return nil, &Error{Op: strings.ToLower(req.Method) + " azure blob", Kind: FailureUnavailable, Err: err}
 	}

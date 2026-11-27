@@ -1,8 +1,16 @@
+# The credentials in this file are public. BucketMux refuses to start with them
+# on any address other than loopback: replace them, or set MASTER_KEY,
+# S3_SECRET_KEY and ADMIN_PASSWORD. For throwaway development only,
+# server.allow_insecure_credentials (ALLOW_INSECURE_CREDENTIALS=true) opts out.
 server:
   addr: ":8080"
   data_dir: "/data"
   # Mount this path on shared storage in multi-instance deployments.
   multipart_staging_dir: "/data/multipart"
+  # Multipart uploads without activity for this long are removed, with their
+  # staged parts. A part that is still arriving counts as activity. Negative
+  # values keep uploads until they are completed or aborted.
+  multipart_upload_ttl_hours: 168
   max_upload_bytes: 5368709120 # 5 GiB total object size
   max_multipart_part_bytes: 536870912 # 512 MiB per part
   max_admin_body_bytes: 1048576 # 1 MiB for non-upload admin mutations

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/gnurub/bucketmux/internal/domain"
 	"github.com/gnurub/bucketmux/internal/store"
@@ -13,13 +14,11 @@ import (
 const nullVersionID = "null"
 
 // currentIsNullVersion reports whether versionID is "null" and names the current
-// object: one written without a version, which has no version row.
+// object: one written without a version. It is the newest "null" version, so it
+// wins over a "null" row that older releases may have left behind.
 func (s *Service) currentIsNullVersion(ctx context.Context, bucket, key, versionID string) (bool, error) {
 	if versionID != nullVersionID {
 		return false, nil
-	}
-	if _, err := s.Store.GetObjectVersion(ctx, bucket, key, versionID); !errors.Is(err, store.ErrNotFound) {
-		return false, err
 	}
 	object := domain.ObjectRecord{Bucket: bucket, Key: key}
 	if _, err := s.Store.GetObject(ctx, bucket, key); errors.Is(err, store.ErrNotFound) {
@@ -31,6 +30,26 @@ func (s *Service) currentIsNullVersion(ctx context.Context, bucket, key, version
 		return false, err
 	}
 	return object.VersionID == "", nil
+}
+
+// replacedNullVersion returns the stored "null" version that a write or delete
+// without versioning replaces, as it does in a suspended S3 bucket, or nil when
+// there is none. A protected version refuses the change.
+func (s *Service) replacedNullVersion(ctx context.Context, bucket domain.Bucket, key string, options DeleteObjectOptions) (*domain.ObjectRecord, error) {
+	if bucket.VersioningEnabled {
+		return nil, nil
+	}
+	stored, err := s.Store.GetObjectVersion(ctx, bucket.Name, key, nullVersionID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load null version: %w", err)
+	}
+	if err := validateObjectDeletion(stored, options); err != nil {
+		return nil, err
+	}
+	return &stored, nil
 }
 
 // deleteNullVersion deletes a current object by its version "null". With

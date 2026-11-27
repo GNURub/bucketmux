@@ -2,7 +2,7 @@
 
 ## OVERVIEW
 
-`internal/provider` contains the storage adapter boundary and concrete backends. Adapters hide local disk, S3-compatible APIs, Cloudinary, and Vercel Blob behind one object contract used by `app.Service`.
+`internal/provider` contains the storage adapter boundary and concrete backends. Adapters hide local disk, S3-compatible APIs, Azure Blob, Cloudinary, and Vercel Blob behind one object contract used by `app.Service`.
 
 ## WHERE TO LOOK
 
@@ -12,6 +12,9 @@
 | Local disk | `local.go` | Filesystem storage under configured provider path; resolves both blob layouts. |
 | Blob keys | `blobkey.go` | Generated key layout, reserved prefixes, `BlobLocator`, `RemoteBucketResolver`, path confinement. |
 | S3-compatible | `s3compat.go` | AWS/R2/MinIO/SeaweedFS-style backend, SigV4, multipart. |
+| Azure Blob | `azure_blob.go` | Shared-key signing, block uploads. |
+| Read deadlines | `read_timeout.go` | `do` bounds the response-header wait of GET and HEAD. |
+| Secret redaction | `redact.go` | Error and health texts never carry URL credentials. |
 | Transfers | `transfer.go` | Shared transport, control deadlines, stall watchdog, ranges, part planning. |
 | Cloudinary | `cloudinary.go` | Non-S3 media API adapter. |
 | Vercel Blob | `vercel_blob.go` | Vercel Blob REST API adapter and path/header rules. |
@@ -30,6 +33,8 @@
 - Local provider rejects path traversal; object keys must never escape the configured root.
 - Vercel Blob pathnames reject unsafe paths and use API-specific headers such as `X-Api-Version`, `X-Vercel-Blob-Access`, and `X-Allow-Overwrite`. Access defaults to private; the token goes only to hosts accepted by `vercelTokenAllowed`.
 - Cloudinary writes raw assets; image assets of older releases stay readable and deletable. Delete tries candidate asset types because cleanup records carry no delivery URL.
+- Send requests through `do` or `sendTransfer`, never `client.Do`, so that reads can fail over quickly.
+- Errors returned without an `*Error` around them must go through `redactError` if they can quote a URL.
 - Never set `http.Client.Timeout`. Use `controlContext` for requests without object content and `sendTransfer` for the rest. Build upload bodies with `setUploadBody`: it sends `Content-Length: 0` for empty objects and never closes the source that failover rewinds.
 - Optional capabilities: `RangeReader`, `UsageReporter`, `PreparedPutAdapter`, `ObjectLister`.
 - Return `*Error` for every remote failure. `StatusCode` 404 means the blob is missing, so a missing store or container must not carry it.

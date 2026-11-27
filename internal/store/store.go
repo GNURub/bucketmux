@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -178,6 +180,13 @@ func (s *Store) rebind(query string) string {
 }
 
 func (s *Store) migrate(ctx context.Context) error {
+	if err := s.migrateSchema(ctx); err != nil {
+		return err
+	}
+	return s.applyDataUpgrades(ctx)
+}
+
+func (s *Store) migrateSchema(ctx context.Context) error {
 	if s.dialect == dialectPostgres {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -436,6 +445,7 @@ CREATE TABLE IF NOT EXISTS multipart_uploads (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_multipart_uploads_listing ON multipart_uploads(bucket, key);
 CREATE TABLE IF NOT EXISTS multipart_parts (
   upload_id TEXT NOT NULL,
   part_number INTEGER NOT NULL,
@@ -576,6 +586,11 @@ CREATE TABLE IF NOT EXISTS repair_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_repair_jobs_recent ON repair_jobs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_repair_jobs_status ON repair_jobs(status, created_at);
+CREATE TABLE IF NOT EXISTS schema_upgrades (
+  name TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS maintenance_leases (
   name TEXT PRIMARY KEY,
   leased_until TEXT NOT NULL,
@@ -690,6 +705,11 @@ DELETE FROM object_attributes WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.
 			return err
 		}
 	}
+	// attributes_blob names the content that s3_etag and headers_json describe.
+	// Releases that do not know these columns leave them behind on overwrite.
+	if err := s.addColumnIfMissing(ctx, executor, "objects", "attributes_blob", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	for _, column := range []string{"metadata_json", "tags_json"} {
 		if err := s.addColumnIfMissing(ctx, executor, "multipart_uploads", column, "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 			return err
@@ -701,6 +721,7 @@ DELETE FROM object_attributes WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.
 		for _, statement := range []string{
 			`CREATE INDEX IF NOT EXISTS idx_objects_key_binary ON objects(bucket, key COLLATE "C")`,
 			`CREATE INDEX IF NOT EXISTS idx_object_versions_key_binary ON object_versions(bucket, key COLLATE "C")`,
+			`CREATE INDEX IF NOT EXISTS idx_multipart_uploads_listing_binary ON multipart_uploads(bucket, key COLLATE "C")`,
 		} {
 			if _, err := executor.ExecContext(ctx, statement); err != nil {
 				return fmt.Errorf("create listing index: %w", err)
@@ -1125,38 +1146,28 @@ func (s *Store) ListBuckets(ctx context.Context) ([]domain.Bucket, error) {
 }
 
 const objectInsert = `
-INSERT INTO objects (bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, generation, created_at, updated_at, s3_etag, headers_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+INSERT INTO objects (bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, generation, created_at, updated_at, s3_etag, headers_json, attributes_blob)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-const objectSelect = `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, generation, created_at, updated_at, s3_etag, headers_json FROM objects`
+const objectSelect = `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, content_type, etag, checksum_sha256, replica_status, generation, created_at, updated_at, s3_etag, headers_json, attributes_blob FROM objects`
 
 func objectRow(obj domain.ObjectRecord) []any {
-	return []any{obj.Bucket, obj.Key, obj.ProviderAccountID, obj.RemoteBucket, obj.RemoteKey, obj.Size, obj.ContentType, obj.ETag, obj.ChecksumSHA256, obj.ReplicaStatus, obj.Generation, obj.CreatedAt.Format(time.RFC3339Nano), obj.UpdatedAt.Format(time.RFC3339Nano), obj.S3ETag, encodeStringMap(obj.Headers)}
+	return []any{obj.Bucket, obj.Key, obj.ProviderAccountID, obj.RemoteBucket, obj.RemoteKey, obj.Size, obj.ContentType, obj.ETag, obj.ChecksumSHA256, obj.ReplicaStatus, obj.Generation, obj.CreatedAt.Format(time.RFC3339Nano), obj.UpdatedAt.Format(time.RFC3339Nano), obj.S3ETag, encodeStringMap(obj.Headers), attributesBlob(obj)}
 }
 
-// PutObject writes an index row unconditionally and releases no blob. Object
-// lifecycle changes must use ApplyObjectChange.
-func (s *Store) PutObject(ctx context.Context, obj domain.ObjectRecord) error {
-	now := time.Now().UTC()
-	if obj.CreatedAt.IsZero() {
-		obj.CreatedAt = now
+// attributesBlob identifies the content that the client ETag and the stored
+// headers of a record describe.
+func attributesBlob(obj domain.ObjectRecord) string {
+	digest := sha256.Sum256([]byte(strings.Join([]string{obj.RemoteKey, obj.ETag, obj.ChecksumSHA256, strconv.FormatInt(obj.Size, 10)}, "\x00")))
+	return hex.EncodeToString(digest[:16])
+}
+
+// dropForeignAttributes ignores a client ETag and headers written for other
+// content, which an older release leaves in place when it overwrites a row.
+func dropForeignAttributes(obj *domain.ObjectRecord, boundTo string) {
+	if boundTo != attributesBlob(*obj) {
+		obj.S3ETag, obj.Headers = "", nil
 	}
-	obj.UpdatedAt = now
-	_, err := s.exec(ctx, objectInsert+`
-ON CONFLICT(bucket, key) DO UPDATE SET
-  provider_account_id=excluded.provider_account_id,
-  remote_bucket=excluded.remote_bucket,
-  remote_key=excluded.remote_key,
-  size=excluded.size,
-  content_type=excluded.content_type,
-  etag=excluded.etag,
-  checksum_sha256=excluded.checksum_sha256,
-  replica_status=excluded.replica_status,
-  generation=excluded.generation,
-  updated_at=excluded.updated_at,
-  s3_etag=excluded.s3_etag,
-  headers_json=excluded.headers_json`, objectRow(obj)...)
-	return err
 }
 
 func (s *Store) GetObject(ctx context.Context, bucket, key string) (domain.ObjectRecord, error) {
@@ -1175,7 +1186,7 @@ func (s *Store) GetObjectWithProvider(ctx context.Context, bucket, key string) (
 	row := s.queryRow(ctx, `
 SELECT
   o.bucket, o.key, o.provider_account_id, o.remote_bucket, o.remote_key, o.size,
-  o.content_type, o.etag, o.checksum_sha256, o.replica_status, o.generation, o.created_at, o.updated_at, o.s3_etag, o.headers_json,
+  o.content_type, o.etag, o.checksum_sha256, o.replica_status, o.generation, o.created_at, o.updated_at, o.s3_etag, o.headers_json, o.attributes_blob,
   p.id, p.name, p.kind, p.endpoint, p.region, p.bucket, p.access_key, p.secret_encrypted,
   p.capacity_bytes, p.used_bytes, p.remote_capacity_bytes, p.remote_used_bytes, p.reserved_bytes,
   p.monthly_uploaded_bytes, p.monthly_period, p.priority, p.enabled, p.availability_status,
@@ -1220,22 +1231,6 @@ func (s *Store) ListObjectsAfter(ctx context.Context, bucket, prefix, startAfter
 		out = append(out, obj)
 	}
 	return out, rows.Err()
-}
-
-// DeleteObject removes the current index entry of a key together with its
-// attributes, so a later object cannot inherit its version or lock state.
-func (s *Store) DeleteObject(ctx context.Context, bucket, key string) error {
-	if _, err := s.exec(ctx, `DELETE FROM objects WHERE bucket = ? AND key = ?`, bucket, key); err != nil {
-		return err
-	}
-	_, err := s.exec(ctx, `DELETE FROM object_attributes WHERE bucket = ? AND key = ?`, bucket, key)
-	return err
-}
-
-func (s *Store) UpsertObjectReplica(ctx context.Context, replica domain.ObjectReplica) error {
-	query, args := replicaUpsert(replica)
-	_, err := s.exec(ctx, query, args...)
-	return err
 }
 
 func replicaUpsert(replica domain.ObjectReplica) (string, []any) {
@@ -1369,11 +1364,6 @@ func (s *Store) ListProviderBucketUsage(ctx context.Context) ([]domain.ProviderB
 	return out, rows.Err()
 }
 
-func (s *Store) AddProviderUsage(ctx context.Context, providerID string, delta int64) error {
-	_, err := s.exec(ctx, `UPDATE provider_accounts SET used_bytes = CASE WHEN used_bytes + ? < 0 THEN 0 ELSE used_bytes + ? END, updated_at = ? WHERE id = ?`, delta, delta, time.Now().UTC().Format(time.RFC3339Nano), providerID)
-	return err
-}
-
 func (s *Store) CreateAuditEvent(ctx context.Context, event domain.AuditEvent) error {
 	if event.CreatedAt.IsZero() {
 		event.CreatedAt = time.Now().UTC()
@@ -1440,25 +1430,6 @@ func (s *Store) GetMultipartUpload(ctx context.Context, uploadID string) (domain
 	return upload, nil
 }
 
-func (s *Store) UpsertMultipartPart(ctx context.Context, part domain.MultipartPart) error {
-	now := time.Now().UTC()
-	if part.CreatedAt.IsZero() {
-		part.CreatedAt = now
-	}
-	part.UpdatedAt = now
-	_, err := s.exec(ctx, `
-INSERT INTO multipart_parts (upload_id, part_number, path, size, etag, checksum_sha256, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(upload_id, part_number) DO UPDATE SET
-  path=excluded.path,
-  size=excluded.size,
-  etag=excluded.etag,
-  checksum_sha256=excluded.checksum_sha256,
-  updated_at=excluded.updated_at
-`, part.UploadID, part.PartNumber, part.Path, part.Size, part.ETag, part.ChecksumSHA256, part.CreatedAt.Format(time.RFC3339Nano), part.UpdatedAt.Format(time.RFC3339Nano))
-	return err
-}
-
 func (s *Store) ListMultipartParts(ctx context.Context, uploadID string) ([]domain.MultipartPart, error) {
 	rows, err := s.query(ctx, `SELECT upload_id, part_number, path, size, etag, checksum_sha256, created_at, updated_at FROM multipart_parts WHERE upload_id = ? ORDER BY part_number ASC`, uploadID)
 	if err != nil {
@@ -1512,11 +1483,12 @@ func scanProvider(row scanner) (domain.ProviderAccount, error) {
 
 func scanObject(row scanner) (domain.ObjectRecord, error) {
 	var obj domain.ObjectRecord
-	var created, updated, headers string
-	if err := row.Scan(&obj.Bucket, &obj.Key, &obj.ProviderAccountID, &obj.RemoteBucket, &obj.RemoteKey, &obj.Size, &obj.ContentType, &obj.ETag, &obj.ChecksumSHA256, &obj.ReplicaStatus, &obj.Generation, &created, &updated, &obj.S3ETag, &headers); err != nil {
+	var created, updated, headers, boundTo string
+	if err := row.Scan(&obj.Bucket, &obj.Key, &obj.ProviderAccountID, &obj.RemoteBucket, &obj.RemoteKey, &obj.Size, &obj.ContentType, &obj.ETag, &obj.ChecksumSHA256, &obj.ReplicaStatus, &obj.Generation, &created, &updated, &obj.S3ETag, &headers, &boundTo); err != nil {
 		return obj, err
 	}
 	obj.Headers = decodeStringMap(headers)
+	dropForeignAttributes(&obj, boundTo)
 	obj.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	obj.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 	return obj, nil
@@ -1525,14 +1497,14 @@ func scanObject(row scanner) (domain.ObjectRecord, error) {
 func scanObjectWithProvider(row scanner) (domain.ObjectRecord, domain.ProviderAccount, error) {
 	var obj domain.ObjectRecord
 	var account domain.ProviderAccount
-	var objectCreated, objectUpdated, objectHeaders string
+	var objectCreated, objectUpdated, objectHeaders, boundTo string
 	var providerKind string
 	var providerEnabled int
 	var providerSettingsJSON string
 	var providerCreated, providerUpdated, unavailableUntil, quotaCheckedAt string
 	if err := row.Scan(
 		&obj.Bucket, &obj.Key, &obj.ProviderAccountID, &obj.RemoteBucket, &obj.RemoteKey, &obj.Size,
-		&obj.ContentType, &obj.ETag, &obj.ChecksumSHA256, &obj.ReplicaStatus, &obj.Generation, &objectCreated, &objectUpdated, &obj.S3ETag, &objectHeaders,
+		&obj.ContentType, &obj.ETag, &obj.ChecksumSHA256, &obj.ReplicaStatus, &obj.Generation, &objectCreated, &objectUpdated, &obj.S3ETag, &objectHeaders, &boundTo,
 		&account.ID, &account.Name, &providerKind, &account.Endpoint, &account.Region, &account.Bucket,
 		&account.AccessKey, &account.SecretEncrypted, &account.CapacityBytes, &account.UsedBytes,
 		&account.RemoteCapacityBytes, &account.RemoteUsedBytes, &account.ReservedBytes,
@@ -1543,6 +1515,7 @@ func scanObjectWithProvider(row scanner) (domain.ObjectRecord, domain.ProviderAc
 		return obj, account, err
 	}
 	obj.Headers = decodeStringMap(objectHeaders)
+	dropForeignAttributes(&obj, boundTo)
 	obj.CreatedAt, _ = time.Parse(time.RFC3339Nano, objectCreated)
 	obj.UpdatedAt, _ = time.Parse(time.RFC3339Nano, objectUpdated)
 	account.Kind = domain.ProviderKind(providerKind)
@@ -1636,11 +1609,10 @@ func (s *Store) CreateMigrationJob(ctx context.Context, job domain.MigrationJob)
 	if job.Status == "" {
 		job.Status = domain.MigrationStatusPending
 	}
-	_, err := s.exec(ctx, `
+	return s.execInBucket(ctx, job.Bucket, `
 INSERT INTO migration_jobs (id, bucket, prefix, source_provider_id, target_provider_id, mode, status, total_objects, processed_objects, succeeded_objects, failed_objects, current_key, last_error, started_at, finished_at, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `, job.ID, job.Bucket, job.Prefix, job.SourceProviderID, job.TargetProviderID, job.Mode, job.Status, job.TotalObjects, job.ProcessedObjects, job.SucceededObjects, job.FailedObjects, job.CurrentKey, job.LastError, formatOptionalTime(job.StartedAt), formatOptionalTime(job.FinishedAt), job.CreatedAt.Format(time.RFC3339Nano), job.UpdatedAt.Format(time.RFC3339Nano))
-	return err
 }
 
 func (s *Store) GetMigrationJob(ctx context.Context, id string) (domain.MigrationJob, error) {

@@ -18,8 +18,7 @@ func (s *Store) CreateRepairJob(ctx context.Context, job domain.RepairJob) error
 	if job.Status == "" {
 		job.Status = domain.RepairStatusPending
 	}
-	_, err := s.exec(ctx, `INSERT INTO repair_jobs (id, bucket, prefix, status, checked_objects, repaired_objects, failed_objects, current_key, last_error, finished_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.Bucket, job.Prefix, job.Status, job.CheckedObjects, job.RepairedObjects, job.FailedObjects, job.CurrentKey, job.LastError, formatOptionalTime(job.FinishedAt), job.CreatedAt.Format(time.RFC3339Nano), job.UpdatedAt.Format(time.RFC3339Nano))
-	return err
+	return s.execInBucket(ctx, job.Bucket, `INSERT INTO repair_jobs (id, bucket, prefix, status, checked_objects, repaired_objects, failed_objects, current_key, last_error, finished_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job.ID, job.Bucket, job.Prefix, job.Status, job.CheckedObjects, job.RepairedObjects, job.FailedObjects, job.CurrentKey, job.LastError, formatOptionalTime(job.FinishedAt), job.CreatedAt.Format(time.RFC3339Nano), job.UpdatedAt.Format(time.RFC3339Nano))
 }
 
 func (s *Store) ClaimNextRepairJob(ctx context.Context) (domain.RepairJob, bool, error) {

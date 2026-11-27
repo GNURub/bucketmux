@@ -240,7 +240,7 @@ func (a *S3CompatAdapter) controlXML(op string, req *http.Request, account domai
 // send signs and performs a control request.
 func (a *S3CompatAdapter) send(op string, req *http.Request, account domain.ProviderAccount, payloadHash string) (*http.Response, error) {
 	signRequest(req, account, payloadHash)
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return nil, &Error{Op: op, Kind: FailureUnavailable, Err: err}
 	}
@@ -314,7 +314,7 @@ func (a *S3CompatAdapter) Head(ctx context.Context, account domain.ProviderAccou
 		return obj, err
 	}
 	signRequest(req, account, emptyPayloadHash)
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return obj, &Error{Op: "head s3-compatible object", Kind: FailureUnavailable, Err: err}
 	}
@@ -342,7 +342,7 @@ func (a *S3CompatAdapter) Delete(ctx context.Context, account domain.ProviderAcc
 		return err
 	}
 	signRequest(req, account, emptyPayloadHash)
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return &Error{Op: "delete s3-compatible object", Kind: FailureUnavailable, Err: err}
 	}
@@ -398,7 +398,7 @@ func (a *S3CompatAdapter) Health(ctx context.Context, account domain.ProviderAcc
 		return unhealthy(account, started, "%s", err.Error())
 	}
 	signRequest(req, account, emptyPayloadHash)
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return unhealthy(account, started, "head bucket failed: %v", err)
 	}
@@ -446,7 +446,7 @@ func (a *S3CompatAdapter) DiscoverBuckets(ctx context.Context, account domain.Pr
 		return nil, err
 	}
 	signRequest(req, account, emptyPayloadHash)
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return nil, &Error{Op: "discover s3-compatible buckets", Kind: FailureUnavailable, Err: err}
 	}
@@ -496,7 +496,7 @@ func (a *S3CompatAdapter) ListObjects(ctx context.Context, account domain.Provid
 		return domain.ProviderObjectPage{}, err
 	}
 	signRequest(req, account, emptyPayloadHash)
-	res, err := a.client.Do(req)
+	res, err := do(a.client, req, account)
 	if err != nil {
 		return domain.ProviderObjectPage{}, &Error{Op: "list s3-compatible objects", Kind: FailureUnavailable, Err: err}
 	}
@@ -523,7 +523,7 @@ func rootURL(account domain.ProviderAccount) (string, error) {
 	}
 	base, err := url.Parse(account.Endpoint)
 	if err != nil {
-		return "", fmt.Errorf("parse provider endpoint: %w", err)
+		return "", redactError(fmt.Errorf("parse provider endpoint: %w", err))
 	}
 	if base.Scheme == "" || base.Host == "" {
 		return "", fmt.Errorf("provider %s endpoint must be an absolute URL", account.ID)
@@ -537,7 +537,7 @@ func bucketURL(account domain.ProviderAccount, bucket string) (string, error) {
 	}
 	base, err := url.Parse(account.Endpoint)
 	if err != nil {
-		return "", fmt.Errorf("parse provider endpoint: %w", err)
+		return "", redactError(fmt.Errorf("parse provider endpoint: %w", err))
 	}
 	base.Path = path.Join(base.Path, bucket)
 	return base.String(), nil
@@ -549,7 +549,7 @@ func objectURL(account domain.ProviderAccount, bucket, key string) (string, erro
 	}
 	base, err := url.Parse(account.Endpoint)
 	if err != nil {
-		return "", fmt.Errorf("parse provider endpoint: %w", err)
+		return "", redactError(fmt.Errorf("parse provider endpoint: %w", err))
 	}
 	if err := confinedBlobPath(bucket, key); err != nil {
 		return "", err

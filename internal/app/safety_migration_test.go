@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"github.com/gnurub/bucketmux/internal/store/storetest"
 	"io"
 	"os"
 	"strings"
@@ -37,12 +38,12 @@ func TestPreservingTheNullVersionKeepsItsLatestLockState(t *testing.T) {
 	}
 	row := current
 	row.VersionID = "null"
-	if err := svc.Store.PutObjectVersion(t.Context(), row); err != nil {
-		t.Fatal(err)
-	}
+	storetest.AddVersion(t, svc.Store, row)
 	// The hold was placed after the version row was recorded.
-	current.LegalHold = true
-	if err := svc.Store.PutObjectAttributes(t.Context(), current); err != nil {
+	if err := svc.Store.RewriteObjectAttributes(t.Context(), "images", "n.txt", "", func(current, _ *domain.ObjectRecord) error {
+		current.LegalHold = true
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.SaveBucket(t.Context(), domain.Bucket{Name: "images", VersioningEnabled: true, ObjectLockEnabled: true}); err != nil {
@@ -75,9 +76,7 @@ func TestMigrationDoesNotOverwriteVersionBlobsOnTheTarget(t *testing.T) {
 	}
 	version := record
 	version.VersionID, version.ProviderAccountID, version.RemoteBucket, version.RemoteKey = "v-kept", "local-target", stored.RemoteBucket, stored.RemoteKey
-	if err := svc.Store.PutObjectVersion(t.Context(), version); err != nil {
-		t.Fatal(err)
-	}
+	storetest.AddVersion(t, svc.Store, version)
 	if err := svc.migrateObjectToProvider(t.Context(), record, "local-target", domain.MigrationModeCopy); err != nil {
 		t.Fatal(err)
 	}

@@ -85,7 +85,7 @@ func TestPostgresListingOrderAndBucketDeletion(t *testing.T) {
 	if upload, err := first.GetMultipartUpload(ctx, "up-"+suffix); err != nil || upload.Headers["Expires"] != "x" {
 		t.Errorf("upload=%+v err=%v", upload, err)
 	}
-	if uploads, err := first.ListMultipartUploads(ctx, bucket, "a/", ""); err != nil || len(uploads) != 1 {
+	if uploads, err := first.ListMultipartUploads(ctx, bucket, "a/", MultipartUploadCursor{}, 10); err != nil || len(uploads) != 1 {
 		t.Errorf("uploads=%+v err=%v", uploads, err)
 	}
 	if err := second.DeleteBucket(ctx, bucket); !errors.Is(err, ErrBucketNotEmpty) {

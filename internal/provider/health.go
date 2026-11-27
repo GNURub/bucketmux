@@ -24,7 +24,7 @@ func providerHealth(account domain.ProviderAccount, started time.Time, status, m
 	return domain.ProviderHealth{
 		ProviderAccountID: account.ID,
 		Status:            status,
-		Message:           message,
+		Message:           redactSecrets(message),
 		CheckedAt:         now,
 		LatencyMillis:     now.Sub(started).Milliseconds(),
 	}

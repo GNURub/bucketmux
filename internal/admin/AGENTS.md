@@ -47,8 +47,11 @@
 - Admin only mounts when `svc.Config.Admin.Enabled` is true in `internal/httpserver/http.go`.
 - Basic Auth is mandatory for every admin route.
 - Some form handlers return JSON only when `Accept` contains `application/json`; otherwise they redirect/render HTML flows.
-- Object delete confirmation phrase is exactly `Eliminar permanentemente`.
-- Move migration confirmation phrase is exactly `Migrar permanentemente` from `internal/app`.
+- Object delete confirmation phrase is exactly `Delete permanently`.
+- Move migration confirmation phrase is exactly `Migrate permanently` from `internal/app`.
+- The only external script is `HTMXScriptURL`, which the server CSP names exactly; change both together.
+- OIDC identities need an allowed group unless `allow_any_user` is set.
+- Upsert APIs clear a client-sent bucket `CreatedAt`: `Service.SaveBucket` only updates records that carry one.
 - Presign default expiry is 900 seconds; accepted range is `1..604800`.
 - Public presign base URL prefers `server.public_base_url`, then forwarded headers, then request host.
 - Empty provider secret/hook header inputs preserve existing encrypted values.

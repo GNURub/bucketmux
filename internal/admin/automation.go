@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/gnurub/bucketmux/internal/domain"
 )
@@ -42,6 +43,7 @@ func (h *Handler) applyDeclarativeConfig(w http.ResponseWriter, r *http.Request)
 		}
 		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
 		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
+		bucket.CreatedAt = time.Time{}
 		if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
 			writeProblem(w, http.StatusBadRequest, "bucket-apply-failed", err.Error())
 			return

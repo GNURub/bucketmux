@@ -194,12 +194,10 @@ func TestUnversionedHeldObjectCannotBeOverwrittenOrDeleted(t *testing.T) {
 	handler := newSafetyHandler(t)
 	mustPut(t, handler, "/images/held.txt", "held")
 	mustPut(t, handler, "/images/src.txt", "other")
-	record, err := handler.svc.Store.GetObject(t.Context(), "images", "held.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	record.LegalHold = true
-	if err := handler.svc.Store.PutObjectAttributes(t.Context(), record); err != nil {
+	if err := handler.svc.Store.RewriteObjectAttributes(t.Context(), "images", "held.txt", "", func(current, _ *domain.ObjectRecord) error {
+		current.LegalHold = true
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	expectStatus(t, serve(handler, http.MethodPut, "/images/held.txt", "overwritten"), http.StatusForbidden)
@@ -266,32 +264,38 @@ func TestVersionedBlobsSurviveSuspendedVersioning(t *testing.T) {
 		expectStatus(t, serve(handler, http.MethodPut, "/images?versioning", versioningSuspendedBody), http.StatusOK)
 		return handler, first, second
 	}
-	assertHistory := func(t *testing.T, handler *Handler, first, second string) {
+	// As in S3, a suspended write or delete replaces the "null" version and
+	// keeps every other version.
+	assertHistory := func(t *testing.T, handler *Handler, null, first, second string) {
 		t.Helper()
-		expectObject(t, handler, "/images/v.txt?versionId=null", "pre-versioning")
+		if null == "" {
+			expectStatus(t, serve(handler, http.MethodGet, "/images/v.txt?versionId=null", ""), http.StatusNotFound)
+		} else {
+			expectObject(t, handler, "/images/v.txt?versionId=null", null)
+		}
 		expectObject(t, handler, "/images/v.txt?versionId="+first, "version-one")
 		expectObject(t, handler, "/images/v.txt?versionId="+second, "version-two")
 	}
 	t.Run("overwrite", func(t *testing.T) {
 		handler, first, second := setup(t)
 		mustPut(t, handler, "/images/v.txt", "suspended-one")
-		assertHistory(t, handler, first, second)
+		assertHistory(t, handler, "suspended-one", first, second)
 		mustPut(t, handler, "/images/v.txt", "suspended-two")
 		expectObject(t, handler, "/images/v.txt", "suspended-two")
-		assertHistory(t, handler, first, second)
+		assertHistory(t, handler, "suspended-two", first, second)
 		expectStatus(t, serve(handler, http.MethodDelete, "/images/v.txt", ""), http.StatusNoContent)
-		assertHistory(t, handler, first, second)
+		assertHistory(t, handler, "", first, second)
 	})
 	t.Run("delete", func(t *testing.T) {
 		handler, first, second := setup(t)
 		expectStatus(t, serve(handler, http.MethodDelete, "/images/v.txt", ""), http.StatusNoContent)
-		assertHistory(t, handler, first, second)
+		assertHistory(t, handler, "", first, second)
 		// A new object under the same key must not inherit the old version id.
 		put := mustPut(t, handler, "/images/v.txt", "fresh")
 		if got := serve(handler, http.MethodHead, "/images/v.txt", "").Header().Get("X-Amz-Version-Id"); got != "" {
 			t.Fatalf("new object inherited version id %q (put %v)", got, put.Header())
 		}
-		assertHistory(t, handler, first, second)
+		assertHistory(t, handler, "fresh", first, second)
 	})
 	t.Run("trash purge", func(t *testing.T) {
 		handler := newSafetyHandler(t)

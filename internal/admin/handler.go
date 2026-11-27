@@ -1210,6 +1210,7 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 		}
 		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
 		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
+		bucket.CreatedAt = time.Time{}
 		if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
 			status := http.StatusInternalServerError
 			if errors.Is(err, app.ErrInvalidBucketState) {
@@ -1713,6 +1714,10 @@ func joinStrings(values []string, separator string) string {
 func wantsJSON(r *http.Request) bool {
 	return strings.Contains(r.Header.Get("Accept"), "application/json")
 }
+
+// HTMXScriptURL is the only external script of the admin UI. The server policy
+// must name it, and its tag pins the content with an integrity digest.
+const HTMXScriptURL = "https://cdn.jsdelivr.net/npm/htmx.org@2.0.10/dist/htmx.min.js"
 
 var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
 	"formatBytes":       formatBytes,
@@ -2234,7 +2239,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
               <label class="provider-field" data-provider-field="secret-key"><span id="provider-secret-label">Secret key</span> <span class="hint">leave empty when updating to preserve it</span><input id="provider-secret-key" name="secret_key" type="password" autocomplete="new-password" placeholder="Enter credential"></label>
               <label class="provider-field" data-provider-field="local-path">Local path<input id="provider-local-path" name="settings_path" placeholder="./data/local-provider"></label>
               <label class="provider-field" data-provider-field="cloud-name">Cloud name<input id="provider-cloud-name" name="settings_cloud_name" placeholder="my-cloud"></label>
-              <label class="provider-field" data-provider-field="vercel-access">Blob access<select id="provider-vercel-access" name="settings_vercel_access"><option value="private">private</option><option value="public">public</option></select></label>
+              <label class="provider-field" data-provider-field="vercel-access">Blob access<select id="provider-vercel-access" name="settings_vercel_access"><option value="">keep current (private for a new account)</option><option value="private">private</option><option value="public">public</option></select></label>
               <label class="provider-field" data-provider-field="vercel-store">Store ID <span class="hint">optional when included in the token</span><input id="provider-vercel-store" name="settings_vercel_store_id" placeholder="store-id"></label>
 
               <details class="provider-advanced">
@@ -2585,7 +2590,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
           providerCloudName.value = '';
           providerCloudName.required = preset.fields.includes('cloud-name');
         }
-        if (providerVercelAccess) providerVercelAccess.value = 'private';
+        if (providerVercelAccess) providerVercelAccess.value = '';
         if (providerAccessLabel) providerAccessLabel.textContent = preset.accessLabel || 'Access key';
         if (providerSecretLabel) providerSecretLabel.textContent = preset.secretLabel || 'Secret key';
         if (selectedProviderName) selectedProviderName.textContent = preset.name;

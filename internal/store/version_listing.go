@@ -76,7 +76,9 @@ func (s *Store) nullVersions(ctx context.Context, bucket, prefix, after, compari
 }
 
 // mergeNullVersions puts each current unversioned object first among the
-// versions of its key. Both inputs hold the first keys of their own set, so the
+// versions of its key. It is the "null" version, so a "null" row that older
+// releases left behind is shadowed: listing both would repeat the marker and
+// paging would never end. Both inputs hold the first keys of their own set, so the
 // first keys of the union are complete.
 func mergeNullVersions(groups [][]domain.ObjectRecord, nulls []domain.ObjectRecord, keys int) [][]domain.ObjectRecord {
 	merged := make([][]domain.ObjectRecord, 0, len(groups)+len(nulls))
@@ -87,7 +89,8 @@ func mergeNullVersions(groups [][]domain.ObjectRecord, nulls []domain.ObjectReco
 		case len(groups) == 0 || nulls[0].Key < groups[0][0].Key:
 			merged, nulls = append(merged, nulls[:1:1]), nulls[1:]
 		default:
-			merged = append(merged, append(nulls[:1:1], groups[0]...))
+			stored := slices.DeleteFunc(groups[0], func(version domain.ObjectRecord) bool { return version.VersionID == "null" })
+			merged = append(merged, append(nulls[:1:1], stored...))
 			groups, nulls = groups[1:], nulls[1:]
 		}
 	}

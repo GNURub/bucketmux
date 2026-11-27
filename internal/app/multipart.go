@@ -64,6 +64,18 @@ func (s *Service) UploadPart(ctx context.Context, bucket, key, uploadID string, 
 	if err != nil {
 		return domain.MultipartPart{}, err
 	}
+	stopRenewing, err := s.keepMultipartAlive(ctx, uploadID)
+	if err != nil {
+		return domain.MultipartPart{}, err
+	}
+	defer stopRenewing()
+	// The parts of one upload never need more room than the largest object.
+	staged, err := s.Store.StagedMultipartBytes(ctx, uploadID, partNumber)
+	if err != nil {
+		return domain.MultipartPart{}, err
+	}
+	room := max(0, s.Config.Server.MaxUploadBytes-staged)
+	limit := min(room, s.Config.Server.MaxMultipartPartBytes)
 	path := filepath.Join(uploadDir, fmt.Sprintf("%05d.part", partNumber))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return domain.MultipartPart{}, fmt.Errorf("create multipart dir: %w", err)
@@ -81,11 +93,14 @@ func (s *Service) UploadPart(ctx context.Context, bucket, key, uploadID string, 
 		}
 	}()
 	hash, md5Hash := sha256.New(), md5.New()
-	written, copyErr := io.Copy(file, io.TeeReader(io.LimitReader(body, s.Config.Server.MaxMultipartPartBytes+1), io.MultiWriter(hash, md5Hash)))
+	written, copyErr := io.Copy(file, io.TeeReader(io.LimitReader(body, limit+1), io.MultiWriter(hash, md5Hash)))
 	if copyErr != nil {
 		return domain.MultipartPart{}, fmt.Errorf("write multipart part: %w", copyErr)
 	}
-	if written > s.Config.Server.MaxMultipartPartBytes {
+	if written > limit {
+		if limit < s.Config.Server.MaxMultipartPartBytes {
+			return domain.MultipartPart{}, s.stagingLimitError()
+		}
 		return domain.MultipartPart{}, fmt.Errorf("%w: multipart part maximum is %d bytes", ErrUploadTooLarge, s.Config.Server.MaxMultipartPartBytes)
 	}
 	if err := file.Sync(); err != nil {
@@ -100,10 +115,23 @@ func (s *Service) UploadPart(ctx context.Context, bucket, key, uploadID string, 
 	committed = true
 	checksum := hex.EncodeToString(hash.Sum(nil))
 	part := domain.MultipartPart{UpdatedAt: time.Now().UTC(), UploadID: uploadID, PartNumber: partNumber, Path: path, Size: written, ETag: quotedHex(md5Hash.Sum(nil)), ChecksumSHA256: checksum}
-	if err := s.Store.UpsertMultipartPart(ctx, part); err != nil {
+	switch err := s.Store.UpsertMultipartPart(ctx, part, s.Config.Server.MaxUploadBytes); {
+	case errors.Is(err, store.ErrNotFound):
+		// Completed, aborted or expired while the part arrived.
+		_ = os.Remove(path)
+		_ = os.Remove(uploadDir)
+		return domain.MultipartPart{}, ErrNoSuchUpload
+	case errors.Is(err, store.ErrMultipartTooLarge):
+		// Parts that arrived at the same time took the room.
+		return domain.MultipartPart{}, s.stagingLimitError()
+	case err != nil:
 		return domain.MultipartPart{}, err
 	}
 	return part, nil
+}
+
+func (s *Service) stagingLimitError() error {
+	return fmt.Errorf("%w: the parts of one upload may hold at most %d bytes", ErrUploadTooLarge, s.Config.Server.MaxUploadBytes)
 }
 
 // S3MinMultipartPartBytes is the smallest size S3 accepts for every part of a
@@ -136,6 +164,12 @@ func (s *Service) CompleteMultipartUpload(ctx context.Context, bucket, key, uplo
 	if err != nil {
 		return domain.ObjectRecord{}, err
 	}
+	// Assembling and storing a large object may outlast the expiry.
+	stopRenewing, err := s.keepMultipartAlive(ctx, uploadID)
+	if err != nil {
+		return domain.ObjectRecord{}, err
+	}
+	defer stopRenewing()
 	parts, err := s.Store.ListMultipartParts(ctx, uploadID)
 	if err != nil {
 		return domain.ObjectRecord{}, err
@@ -163,6 +197,7 @@ func (s *Service) CompleteMultipartUpload(ctx context.Context, bucket, key, uplo
 	if err != nil {
 		return domain.ObjectRecord{}, err
 	}
+	stopRenewing()
 	_ = s.cleanupMultipart(ctx, uploadID, ordered)
 	return obj, nil
 }

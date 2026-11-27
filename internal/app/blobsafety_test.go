@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/gnurub/bucketmux/internal/store/storetest"
 	"io"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/gnurub/bucketmux/internal/config"
 	"github.com/gnurub/bucketmux/internal/domain"
 	"github.com/gnurub/bucketmux/internal/provider"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 const hookedKind = domain.ProviderKind("test-hooked")
@@ -195,7 +197,12 @@ func TestReplicationOntoThePrimaryProviderNeverTouchesThePrimary(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := mustObject(t, svc, "images", "k")
-	if err := svc.Store.UpsertObjectReplica(t.Context(), domain.ObjectReplica{Bucket: "images", Key: "k", ProviderAccountID: "second", Generation: current.Generation, Status: replicaStatusPending}); err != nil {
+	// A replica queued on the provider that is now the primary.
+	next := current
+	if err := svc.Store.HydrateObjectAttributes(t.Context(), &current); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Store.ApplyObjectChange(t.Context(), store.ObjectChange{Bucket: "images", Key: "k", Current: &current, Next: &next, ReplicaTargets: []string{"second"}}); err != nil {
 		t.Fatal(err)
 	}
 	hooked.corrupt = true
@@ -388,7 +395,11 @@ func TestSuspendingVersioningPreservesStoredVersions(t *testing.T) {
 	if err := svc.DeleteObject(t.Context(), "images", "k"); err != nil {
 		t.Fatal(err)
 	}
-	for id, want := range map[string]string{"null": "null-version", second.VersionID: "version-two", third.VersionID: "version-three"} {
+	// As in S3, the suspended writes and the delete replaced the "null" version.
+	if _, _, err := svc.GetObjectVersion(t.Context(), "images", "k", "null"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("GetObjectVersion(null) error = %v, want ErrNotFound", err)
+	}
+	for id, want := range map[string]string{second.VersionID: "version-two", third.VersionID: "version-three"} {
 		body, _, err := svc.GetObjectVersion(t.Context(), "images", "k", id)
 		if err != nil {
 			t.Errorf("GetObjectVersion(%s) error = %v", id, err)
@@ -411,9 +422,7 @@ func TestLifecycleTerminatesWhenProviderDeletesKeepFailing(t *testing.T) {
 	past := time.Now().UTC().Add(-time.Hour)
 	for i := range 120 {
 		record := domain.ObjectRecord{Bucket: "images", Key: fmt.Sprintf("k%03d", i), ProviderAccountID: "second", RemoteBucket: "storage", RemoteKey: fmt.Sprintf("k%03d", i), Size: 1}
-		if err := svc.Store.PutTrashObject(t.Context(), domain.TrashRecord{ID: fmt.Sprintf("trash-%03d", i), Object: record, DeletedAt: past, PurgeAfter: past}); err != nil {
-			t.Fatal(err)
-		}
+		storetest.AddTrash(t, svc.Store, domain.TrashRecord{ID: fmt.Sprintf("trash-%03d", i), Object: record, DeletedAt: past, PurgeAfter: past})
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

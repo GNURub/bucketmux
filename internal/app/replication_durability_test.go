@@ -104,8 +104,8 @@ func TestReplicationRetriesChecksumMismatchAndVerifiesDownloadedBytes(t *testing
 	target.omitChecksum = true
 	retry := replicas[0]
 	retry.NextAttemptAt = time.Now().UTC().Add(-time.Second)
-	if err := svc.Store.UpsertObjectReplica(t.Context(), retry); err != nil {
-		t.Fatal(err)
+	if applied, err := svc.Store.UpdateObjectReplicaState(t.Context(), retry); err != nil || !applied {
+		t.Fatalf("make the replica due: applied=%v err=%v", applied, err)
 	}
 	claimed, ok, err = svc.Store.ClaimNextObjectReplica(t.Context())
 	if err != nil || !ok || claimed.Attempts != 2 {

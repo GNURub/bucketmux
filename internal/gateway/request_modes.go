@@ -84,12 +84,15 @@ const (
 	maxTagValueSize = 256
 )
 
-// invalidTaggingHeader refuses an x-amz-tagging value that could only be
-// dropped or truncated.
-func invalidTaggingHeader(header http.Header) (requestMode, bool) {
-	raw := header.Get("X-Amz-Tagging")
+// invalidTagging refuses x-amz-tagging values that could only be dropped or
+// truncated: only one value is applied.
+func invalidTagging(values []string) (requestMode, bool) {
+	raw := ""
+	if len(values) > 0 {
+		raw = values[0]
+	}
 	tags, err := url.ParseQuery(raw)
-	valid := err == nil && len(tags) <= maxObjectTags
+	valid := len(values) <= 1 && err == nil && len(tags) <= maxObjectTags
 	for key, values := range tags {
 		valid = valid && len(values) == 1 && key != "" && utf8.RuneCountInString(key) <= maxTagKeyChars && utf8.RuneCountInString(values[0]) <= maxTagValueSize
 	}

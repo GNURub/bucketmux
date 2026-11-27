@@ -32,10 +32,11 @@ func (e *Error) Error() string {
 	if e == nil {
 		return "<nil>"
 	}
+	cause := fmt.Sprint(e.Err)
 	if e.StatusCode > 0 {
-		return fmt.Sprintf("%s provider request failed (%s, status=%d): %v", e.Op, e.Kind, e.StatusCode, e.Err)
+		return fmt.Sprintf("%s provider request failed (%s, status=%d): %s", e.Op, e.Kind, e.StatusCode, redactSecrets(cause))
 	}
-	return fmt.Sprintf("%s provider request failed (%s): %v", e.Op, e.Kind, e.Err)
+	return fmt.Sprintf("%s provider request failed (%s): %s", e.Op, e.Kind, redactSecrets(cause))
 }
 
 func (e *Error) Unwrap() error { return e.Err }

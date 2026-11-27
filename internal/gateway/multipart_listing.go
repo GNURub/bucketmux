@@ -1,11 +1,12 @@
 package gateway
 
 import (
+	"context"
 	"encoding/xml"
 	"net/http"
 	"strconv"
 
-	"github.com/gnurub/bucketmux/internal/domain"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 type listMultipartUploadsResult struct {
@@ -50,59 +51,75 @@ func (h *Handler) listMultipartUploads(w http.ResponseWriter, r *http.Request, b
 		h.writeBucketLookupError(w, err)
 		return
 	}
-	uploads, err := h.svc.Store.ListMultipartUploads(r.Context(), bucket, prefix, keyMarker)
-	if err != nil {
-		h.writeObjectError(w, err)
-		return
-	}
 	response := listMultipartUploadsResult{Xmlns: s3Namespace, Bucket: bucket, KeyMarker: encode(keyMarker), UploadIDMarker: uploadIDMarker,
 		Prefix: encode(prefix), Delimiter: encode(delimiter), MaxUploads: limit, EncodingType: encoding}
-	count, lastPrefix, nextKey, nextID := 0, "", "", ""
-	for _, upload := range uploadsAfterMarker(uploads, keyMarker, uploadIDMarker) {
-		common := commonPrefix(upload.Key, prefix, delimiter)
-		if common != "" && (common == lastPrefix || common <= keyMarker) {
-			continue
+	if limit > 0 {
+		page := uploadPage{bucket: bucket, prefix: prefix, delimiter: delimiter, keyMarker: keyMarker, limit: limit, encode: encode, response: &response}
+		if err := h.fillUploadPage(r.Context(), page, uploadCursor(prefix, delimiter, keyMarker, uploadIDMarker)); err != nil {
+			h.writeObjectError(w, err)
+			return
 		}
-		if limit == 0 {
-			break
-		}
-		if count == limit {
-			response.IsTruncated = true
-			response.NextKeyMarker, response.NextUploadIDMarker = encode(nextKey), nextID
-			break
-		}
-		count++
-		if common != "" {
-			response.CommonPrefixes = append(response.CommonPrefixes, commonPrefixEntry{Prefix: encode(common)})
-			lastPrefix, nextKey, nextID = common, common, ""
-			continue
-		}
-		response.Uploads = append(response.Uploads, uploadEntry{Key: encode(upload.Key), UploadID: upload.UploadID, Initiator: gatewayOwner, Owner: gatewayOwner, StorageClass: "STANDARD", Initiated: s3Time(upload.CreatedAt)})
-		nextKey, nextID = upload.Key, upload.UploadID
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	_ = xml.NewEncoder(w).Encode(response)
 }
 
-// uploadsAfterMarker drops the uploads that earlier pages listed. uploads are
-// ordered by key and initiation time and none sorts before keyMarker. A marker
-// upload that is gone, because it was completed or aborted, starts its key over:
-// entries may repeat but none is skipped.
-func uploadsAfterMarker(uploads []domain.MultipartUpload, keyMarker, uploadIDMarker string) []domain.MultipartUpload {
-	if keyMarker == "" {
-		return uploads
+type uploadPage struct {
+	bucket, prefix, delimiter, keyMarker string
+	limit                                int
+	encode                               func(string) string
+	response                             *listMultipartUploadsResult
+}
+
+// uploadCursor is where the page after the markers starts. A marker that is a
+// common prefix was listed with everything below it.
+func uploadCursor(prefix, delimiter, keyMarker, uploadIDMarker string) store.MultipartUploadCursor {
+	if uploadIDMarker == "" && keyMarker != "" && commonPrefix(keyMarker, prefix, delimiter) == keyMarker {
+		return store.MultipartUploadCursor{PastPrefix: keyMarker}
 	}
-	end := 0
-	for end < len(uploads) && uploads[end].Key == keyMarker {
-		if uploadIDMarker != "" && uploads[end].UploadID == uploadIDMarker {
-			return uploads[end+1:]
+	return store.MultipartUploadCursor{Key: keyMarker, UploadID: uploadIDMarker}
+}
+
+// fillUploadPage reads batches no larger than a page needs until it holds limit
+// entries and knows whether more follow.
+func (h *Handler) fillUploadPage(ctx context.Context, page uploadPage, cursor store.MultipartUploadCursor) error {
+	count, lastPrefix, nextKey, nextID := 0, "", "", ""
+	for {
+		batch := page.limit + 1
+		uploads, err := h.svc.Store.ListMultipartUploads(ctx, page.bucket, page.prefix, cursor, batch)
+		if err != nil {
+			return err
 		}
-		end++
+		grouped := ""
+		for _, upload := range uploads {
+			cursor = store.MultipartUploadCursor{Key: upload.Key, UploadID: upload.UploadID}
+			common := commonPrefix(upload.Key, page.prefix, page.delimiter)
+			grouped = common
+			if common != "" && (common == lastPrefix || common <= page.keyMarker) {
+				continue
+			}
+			if count == page.limit {
+				page.response.IsTruncated = true
+				page.response.NextKeyMarker, page.response.NextUploadIDMarker = page.encode(nextKey), nextID
+				return nil
+			}
+			count++
+			if common != "" {
+				page.response.CommonPrefixes = append(page.response.CommonPrefixes, commonPrefixEntry{Prefix: page.encode(common)})
+				lastPrefix, nextKey, nextID = common, common, ""
+				continue
+			}
+			page.response.Uploads = append(page.response.Uploads, uploadEntry{Key: page.encode(upload.Key), UploadID: upload.UploadID, Initiator: gatewayOwner, Owner: gatewayOwner, StorageClass: "STANDARD", Initiated: s3Time(upload.CreatedAt)})
+			nextKey, nextID = upload.Key, upload.UploadID
+		}
+		if len(uploads) < batch {
+			return nil
+		}
+		// Whatever else lies below the last common prefix is already listed.
+		if grouped != "" {
+			cursor = store.MultipartUploadCursor{PastPrefix: grouped}
+		}
 	}
-	if uploadIDMarker == "" {
-		return uploads[end:]
-	}
-	return uploads
 }
 
 type listPartsResult struct {

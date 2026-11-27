@@ -32,6 +32,19 @@ func (s *Store) requireBucket(ctx context.Context, tx *sql.Tx, bucket string) er
 	return err
 }
 
+// execInBucket runs a statement that adds a row to a bucket, which must exist.
+// Locking the bucket row first also keeps DeleteBucket from removing it until
+// the row is committed.
+func (s *Store) execInBucket(ctx context.Context, bucket, query string, args ...any) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.txExpectOne(ctx, tx, fmt.Errorf("%w: %s", ErrNoSuchBucket, bucket), `UPDATE buckets SET updated_at = updated_at WHERE name = ?`, bucket); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, s.rebind(query), args...)
+		return err
+	})
+}
+
 // bucketContents counts, in one statement and so from one snapshot, everything
 // that keeps a bucket from being deleted. Finished jobs and cleanups of blobs
 // that nothing references do not: cleanups need no bucket, and an upload still

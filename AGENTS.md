@@ -35,10 +35,10 @@ s3-like-switcher/
 | Browser upload helpers | `internal/gateway/uppy.go` | Uppy direct and multipart helper endpoints. |
 | Admin UI/API | `internal/admin/handler.go` | Basic Auth, embedded template, REST APIs, destructive confirmations. |
 | DB schema and SQL | `internal/store/store.go` | Startup migrations, SQLite/Postgres dialects, job claiming. |
-| Provider backends | `internal/provider/` | Adapter interface plus local, S3-compatible, Cloudinary, Vercel Blob. |
+| Provider backends | `internal/provider/` | Adapter interface plus local, S3-compatible, Azure Blob, Cloudinary, Vercel Blob. |
 | Placement policy | `internal/router/placement.go` | Priority, cost, capacity, `max_object_size_bytes`, `min_free_bytes`. |
 | Runtime config | `internal/config/config.go`, `config.example.yaml` | YAML first, then env overrides. |
-| Docker/CI | `Dockerfile`, `.github/workflows/docker-image.yml` | Multi-arch GHCR image only; no test workflow. |
+| Docker/CI | `Dockerfile`, `.github/workflows/docker-image.yml` | Tests, race, vet, lint, vulnerability scan and E2E jobs gate the multi-arch GHCR image. |
 | Local/multi-node examples | `docker-compose.single.yml`, `docker-compose.multiple.yml`, `examples/` | Multi-node uses Postgres, Redis, nginx `ip_hash`. |
 
 ## CODE MAP
@@ -66,7 +66,8 @@ s3-like-switcher/
 - Prefer `store.sqlite.path`; `server.db_path` is deprecated but still supported for SQLite.
 - Physical blob keys are generated and immutable (`bucketmux-blobs/v1/...`); only the blob cleanup outbox deletes blobs. See README "Physical storage layout".
 - Provider secrets and hook headers are encrypted through `internal/crypto.SecretBox` before persistence.
-- Background workers start in `app.NewService`: hooks, migrations, replication.
+- Background workers start in `app.NewService`: hooks, migrations, replication, inventory, repair, lifecycle, blob cleanup, quota reconciliation, multipart expiry and WASM plugins.
+- `config.Load` refuses the published example credentials off loopback, and OIDC admin login without `allowed_groups` or `allow_any_user`.
 - Multi-instance mode should use Postgres plus Redis leases; compose mounts separate `/data` volumes per replica.
 
 ## ANTI-PATTERNS (THIS PROJECT)
@@ -74,12 +75,12 @@ s3-like-switcher/
 - Do not enable virtual-hosted-style S3 URLs for local deployments unless DNS routes bucket subdomains; use path-style access.
 - Do not add instance-local providers in multi-replica deployments unless `/data` is shared across replicas.
 - Do not rely on compose defaults for production secrets (`BUCKETMUX_MASTER_KEY`, admin password, Postgres password).
-- Do not change destructive confirmation phrases without updating tests and admin copy: `Eliminar permanentemente`, `Migrar permanentemente`.
+- Do not change destructive confirmation phrases without updating tests and admin copy: `Delete permanently`, `Migrate permanently`.
 - Do not write Postgres `$1` placeholders directly in store queries; write `?` and let `Store.rebind` convert.
 
 ## UNIQUE STYLES
 
-- Admin UI copy includes Spanish destructive confirmations while code/docs are otherwise English.
+- Admin UI copy, code and docs are in English.
 - Admin/API code intentionally mixes form flows and JSON APIs in one handler; keep exact route and content-type behavior tested.
 - Store timestamps are RFC3339Nano strings; booleans are integer `0/1`; JSON-ish fields are stored as TEXT `*_json`.
 - Provider routing policy is data-driven through provider `settings` keys: `cost_per_gb_month`, `max_object_size_bytes`, `min_free_bytes`.
@@ -101,7 +102,7 @@ docker compose -f docker-compose.multiple.yml up --build
 ## NOTES
 
 - `Makefile` test target pins `GOCACHE=/tmp/go-build` and `GOMODCACHE=/tmp/go/pkg/mod`; reuse that in CI-like environments.
-- Existing GitHub Actions only builds/pushes the Docker image to GHCR; it does not run `go test ./...`.
+- GitHub Actions runs `go test ./...`, the race detector, `go vet`, staticcheck, golangci-lint, govulncheck, Trivy and the E2E jobs before publishing the image.
 - Multipart parts stage under `server.data_dir`; in multi-node mode sticky routing or shared staging storage is required.
 - `examples/config.multiple.yaml` intentionally leaves `providers: []`; configure shared remote providers through YAML or admin before production use.
 - Child knowledge bases exist for high-risk packages: `internal/app`, `internal/gateway`, `internal/provider`, `internal/store`, `internal/admin`.

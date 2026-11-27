@@ -11,7 +11,10 @@
 | Open DB | `store.go` | `OpenConfig`, public `OpenSQLite`, internal-engine `OpenTurso`, `OpenPostgres`. |
 | Schema migrations | `store.go:migrate` | Creates tables/indexes and adds legacy columns. |
 | SQL dialect handling | `store.go:rebind` | `?` placeholders become `$N` for Postgres. |
-| Provider/bucket/object CRUD | `store.go` | `UpsertProvider`, `UpsertBucket`, `PutObject`; `GetObjectWithProvider` is the joined gateway hot path. |
+| Provider/bucket/object CRUD | `store.go` | `UpsertProvider`, `UpsertBucket`, `UpdateBucket`; `GetObjectWithProvider` is the joined gateway hot path. |
+| Test fixtures | `fixtures_test.go`, `storetest/` | Unconditional writes exist only in test files; other packages use `storetest`. |
+| One-time data upgrades | `upgrades.go` | Recorded in `schema_upgrades`. |
+| Multipart staging | `multipart_staging.go`, `multipart_listing.go` | Staged-byte bound, expiry, keyset listing. |
 | Atomic index changes | `object_changes.go` | Generation compare-and-swap; releases blobs in the same transaction. |
 | Lock-state CAS | `lockstate.go` | Conditional version delete/restore/refresh and the locked `RewriteObjectAttributes`. |
 | Inventory import | `tombstones.go` | `ImportObject` is atomic with usage and checks tombstones and cleanups. |
@@ -19,7 +22,7 @@
 | Version paging | `version_listing.go` | `VersionsByKey` never splits the versions of a key. |
 | Cleanup outbox | `blobs.go` | `blob_cleanups` intents, claims, quota release, reference candidates. |
 | Worker claims | `store.go` | Atomic hook/replica/migration claims plus stale-running recovery. |
-| Multipart records | `store.go` | `CreateMultipartUpload`, `UpsertMultipartPart`, cleanup. |
+| Multipart records | `store.go` | `CreateMultipartUpload`, `ListMultipartParts`, cleanup. |
 | Hooks/audit/usage | `store.go` | Hook deliveries, audit log, provider usage. |
 
 ## CONVENTIONS
@@ -42,7 +45,8 @@
 
 - Do not add a row to a bucket without calling `requireBucket` in the same transaction, after its first write; `DeleteBucket` relies on it. New bucket-bound tables also belong in `bucketContents`.
 - Do not order or compare keys with plain `key` in listings; use `keyColumn()` (PostgreSQL needs `COLLATE "C"`). Do not match prefixes with `LIKE`.
-- `s3_etag` is empty on older rows. Moving content must keep the client ETag (`pinClientETag`).
+- `s3_etag` is empty on older rows. Moving content must keep the computed `ClientETag()`, never a raw provider ETag.
+- `objects.attributes_blob` names the content that `s3_etag` and `headers_json` describe; every statement that writes the content columns must write it, or reads ignore both.
 - Do not change or destroy retention or legal hold with an unconditional write: every such write compares the lock state its author read.
 - `object_attributes` rows are removed with their `objects` row, so check them after taking the row lock and before deleting or swapping it.
 - Lock the current `objects` row before version rows.

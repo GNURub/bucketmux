@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"github.com/gnurub/bucketmux/internal/store/storetest"
 	"maps"
 	"mime/multipart"
 	"net/http"
@@ -158,9 +159,7 @@ func TestStoredETagOfOlderRowsKeepsWorking(t *testing.T) {
 	const legacy = `"legacy-sha-etag"`
 	older := domain.ObjectRecord{Bucket: current.Bucket, Key: current.Key, ProviderAccountID: current.ProviderAccountID, RemoteBucket: current.RemoteBucket, RemoteKey: current.RemoteKey,
 		Size: current.Size, ContentType: current.ContentType, ETag: legacy, ChecksumSHA256: current.ChecksumSHA256, ReplicaStatus: "none", Generation: current.Generation, CreatedAt: current.CreatedAt}
-	if err := handler.svc.Store.PutObject(t.Context(), older); err != nil {
-		t.Fatal(err)
-	}
+	storetest.IndexObject(t, handler.svc.Store, older)
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		if got := serve(handler, method, "/images/old.txt", "").Header().Get("ETag"); got != legacy {
 			t.Fatalf("%s ETag=%s", method, got)
