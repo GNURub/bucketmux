@@ -123,6 +123,15 @@ func (s *Store) ListTrashObjects(ctx context.Context, limit int) ([]domain.Trash
 	return result, rows.Err()
 }
 
+// ListBucketTrashObjects returns the trash entries of a bucket whose key starts
+// with prefix, oldest first, so that deleting what is listed reaches them all.
+func (s *Store) ListBucketTrashObjects(ctx context.Context, bucket, prefix string, limit int) ([]domain.TrashRecord, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	return s.listTrash(ctx, ` WHERE bucket = ? AND substr(key, 1, length(?)) = ? ORDER BY deleted_at ASC, id ASC LIMIT ?`, bucket, prefix, prefix, limit)
+}
+
 // ListTrashObjectsDue returns the entries due at now that sort after the last
 // entry of the previous page; a zero after starts at the beginning.
 func (s *Store) ListTrashObjectsDue(ctx context.Context, now time.Time, after domain.TrashRecord, limit int) ([]domain.TrashRecord, error) {

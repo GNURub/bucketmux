@@ -195,7 +195,7 @@ func (h *UppyHandler) createMultipart(w http.ResponseWriter, r *http.Request) {
 	}
 	upload, err := h.svc.CreateMultipartUpload(r.Context(), bucket, key, req.ContentType)
 	if err != nil {
-		writeUppyMultipartError(w, err)
+		writeUppyServiceError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"uploadId": upload.UploadID, "key": upload.Key, "bucket": upload.Bucket})
@@ -238,7 +238,7 @@ func (h *UppyHandler) listMultipartParts(w http.ResponseWriter, r *http.Request)
 	}
 	parts, err := h.svc.ListMultipartParts(r.Context(), defaultString(req.Bucket, "images"), uppyObjectKey(req.Key), req.UploadID)
 	if err != nil {
-		writeUppyMultipartError(w, err)
+		writeUppyServiceError(w, err)
 		return
 	}
 	out := make([]map[string]any, 0, len(parts))
@@ -263,7 +263,7 @@ func (h *UppyHandler) completeMultipart(w http.ResponseWriter, r *http.Request) 
 	}
 	obj, err := h.svc.CompleteMultipartUpload(r.Context(), defaultString(req.Bucket, "images"), uppyObjectKey(req.Key), req.UploadID, requested, domain.WriteCondition{}, app.CompletionChecks{})
 	if err != nil {
-		writeUppyMultipartError(w, err)
+		writeUppyServiceError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"location": "/" + obj.Bucket + "/" + obj.Key, "bucket": obj.Bucket, "key": obj.Key})
@@ -283,7 +283,7 @@ func (h *UppyHandler) abortMultipart(w http.ResponseWriter, r *http.Request) {
 		req = uppyMultipartRef(r.URL.Query())
 	}
 	if err := h.svc.AbortMultipartUpload(r.Context(), defaultString(req.Bucket, "images"), uppyObjectKey(req.Key), req.UploadID); err != nil {
-		writeUppyMultipartError(w, err)
+		writeUppyServiceError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -301,7 +301,9 @@ func uppyObjectKey(key string) string {
 	return strings.TrimFunc(key, func(char rune) bool { return char == '/' || unicode.IsSpace(char) })
 }
 
-func writeUppyMultipartError(w http.ResponseWriter, err error) {
+// writeUppyServiceError answers an error of the service in the JSON shape of the
+// Uppy helpers, with the status its cause calls for.
+func writeUppyServiceError(w http.ResponseWriter, err error) {
 	status, message := http.StatusBadRequest, err.Error()
 	if code, _, _ := s3ErrorFor(err); code == http.StatusInternalServerError {
 		log.Printf("uppy request failed: %v", err)

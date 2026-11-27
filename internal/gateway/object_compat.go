@@ -228,14 +228,15 @@ func (h *Handler) putObjectTagging(w http.ResponseWriter, r *http.Request, bucke
 		writeS3Error(w, http.StatusBadRequest, "MalformedXML", err.Error())
 		return
 	}
+	// The set is counted before it becomes a map, which would hide duplicates.
 	if len(request.TagSet) > 10 {
-		writeS3Error(w, http.StatusBadRequest, "BadRequest", "an object can have at most 10 tags")
+		writeS3Error(w, http.StatusBadRequest, "BadRequest", app.ErrTooManyTags.Error())
 		return
 	}
 	tags := map[string]string{}
 	for _, tag := range request.TagSet {
-		if tag.Key == "" || len(tag.Key) > 128 || len(tag.Value) > 256 {
-			writeS3Error(w, http.StatusBadRequest, "InvalidTag", "tag keys must be 1-128 characters and values at most 256 characters")
+		if err := app.ValidateObjectTags(map[string]string{tag.Key: tag.Value}); err != nil {
+			writeS3Error(w, http.StatusBadRequest, "InvalidTag", err.Error())
 			return
 		}
 		if _, duplicate := tags[tag.Key]; duplicate {

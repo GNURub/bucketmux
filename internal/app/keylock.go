@@ -20,6 +20,19 @@ type keyedMutexEntry struct {
 	waiters int
 }
 
+// heldBuckets returns the bucket part of every lock that is held.
+func (m *keyedMutex) heldBuckets() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var held []string
+	for id, entry := range m.entries {
+		if len(entry.held) > 0 {
+			held = append(held, id.bucket)
+		}
+	}
+	return held
+}
+
 // tryLock takes the lock only when it is free.
 func (m *keyedMutex) tryLock(bucket, key string) (func(), bool) {
 	id, entry, release := m.enter(bucket, key)

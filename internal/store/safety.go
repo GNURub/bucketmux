@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -20,8 +22,9 @@ func (s *Store) CreateBucket(ctx context.Context, b domain.Bucket) (bool, error)
 }
 
 // UpdateBucket changes the settings of an existing bucket and never creates one.
-// It reports false when the bucket is gone, or when the change would disable an
-// object lock that was enabled meanwhile.
+// It reports false when the bucket is gone, when the change would disable an
+// object lock that was enabled meanwhile, or, for settings that carry an update
+// time, when the row changed since then.
 func (s *Store) UpdateBucket(ctx context.Context, b domain.Bucket) (bool, error) {
 	args, err := bucketRow(b)
 	if err != nil {
@@ -30,7 +33,42 @@ func (s *Store) UpdateBucket(ctx context.Context, b domain.Bucket) (bool, error)
 	// bucketRow orders the columns of bucketInsert: the name, the settings,
 	// created_at and updated_at.
 	settings := append(append([]any{}, args[1:10]...), args[11], b.Name, boolToInt(b.ObjectLockEnabled))
-	return s.execOne(ctx, `UPDATE buckets SET replication_enabled = ?, replication_provider_ids_json = ?, versioning_enabled = ?, trash_enabled = ?, trash_retention_days = ?, object_lock_enabled = ?, default_retention_mode = ?, default_retention_days = ?, lifecycle_rules_json = ?, updated_at = ? WHERE name = ? AND (object_lock_enabled = 0 OR CAST(? AS INTEGER) = 1)`, settings...)
+	query := `UPDATE buckets SET replication_enabled = ?, replication_provider_ids_json = ?, versioning_enabled = ?, trash_enabled = ?, trash_retention_days = ?, object_lock_enabled = ?, default_retention_mode = ?, default_retention_days = ?, lifecycle_rules_json = ?, updated_at = ? WHERE name = ? AND (object_lock_enabled = 0 OR CAST(? AS INTEGER) = 1)`
+	if !b.UpdatedAt.IsZero() {
+		query += ` AND updated_at = ?`
+		settings = append(settings, b.UpdatedAt.UTC().Format(time.RFC3339Nano))
+	}
+	return s.execOne(ctx, query, settings...)
+}
+
+// BucketLifecycleRules returns the lifecycle rules of a bucket and their stored
+// form, which UpdateBucketLifecycleRules compares.
+func (s *Store) BucketLifecycleRules(ctx context.Context, name string) ([]domain.LifecycleRule, string, error) {
+	var stored string
+	err := s.queryRow(ctx, `SELECT lifecycle_rules_json FROM buckets WHERE name = ?`, name).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", ErrNotFound
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var rules []domain.LifecycleRule
+	if stored != "" {
+		if err := json.Unmarshal([]byte(stored), &rules); err != nil {
+			return nil, "", fmt.Errorf("decode bucket lifecycle rules: %w", err)
+		}
+	}
+	return rules, stored, nil
+}
+
+// UpdateBucketLifecycleRules writes only the lifecycle rules of a bucket, and
+// only while their stored form is still previous. It reports whether it did.
+func (s *Store) UpdateBucketLifecycleRules(ctx context.Context, name string, rules []domain.LifecycleRule, previous string) (bool, error) {
+	encoded, err := json.Marshal(rules)
+	if err != nil {
+		return false, fmt.Errorf("encode bucket lifecycle rules: %w", err)
+	}
+	return s.execOne(ctx, `UPDATE buckets SET lifecycle_rules_json = ?, updated_at = ? WHERE name = ? AND lifecycle_rules_json = ?`, string(encoded), time.Now().UTC().Format(time.RFC3339Nano), name, previous)
 }
 
 const bucketInsert = `
@@ -51,7 +89,7 @@ func bucketRow(b domain.Bucket) ([]any, error) {
 		return nil, fmt.Errorf("encode bucket lifecycle rules: %w", err)
 	}
 	if b.TrashRetentionDays <= 0 {
-		b.TrashRetentionDays = 30
+		b.TrashRetentionDays = domain.DefaultTrashRetentionDays
 	}
 	return []any{b.Name, boolToInt(b.ReplicationEnabled), string(replicationProviderIDs), boolToInt(b.VersioningEnabled), boolToInt(b.TrashEnabled), b.TrashRetentionDays, boolToInt(b.ObjectLockEnabled), b.DefaultRetentionMode, b.DefaultRetentionDays, string(lifecycleRules), b.CreatedAt.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)}, nil
 }
@@ -83,3 +121,7 @@ func parseLockTime(value string) (time.Time, error) {
 	}
 	return parsed, nil
 }
+
+// ErrBucketChanged reports a write that was decided on bucket settings which
+// changed since they were read.
+var ErrBucketChanged = errors.New("bucket settings changed since they were read")

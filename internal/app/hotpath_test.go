@@ -480,7 +480,7 @@ func TestAWakeUpDuringADrainIsNotLost(t *testing.T) {
 	svc, _ := newBlobTestService(t, nil)
 	svc.blobCleanupEvery = time.Hour
 	putString(t, svc, "images", "k", "doomed")
-	unlock, err := svc.lockCleanups(t.Context())
+	unlock, err := svc.lockCleanups(t.Context(), "local")
 	if err != nil {
 		t.Fatal(err)
 	}

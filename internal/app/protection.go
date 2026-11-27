@@ -35,6 +35,9 @@ type DeleteObjectOptions struct {
 type DeleteObjectResult struct {
 	VersionID    string
 	DeleteMarker bool
+	// Removed reports, together with an error, that a version was already
+	// removed for good when the operation failed.
+	Removed bool
 }
 
 func (s *Service) GetProtectedObject(ctx context.Context, bucket, key, versionID string) (domain.ObjectRecord, error) {
@@ -170,7 +173,12 @@ func unifyLockState(rows []*domain.ObjectRecord, now time.Time) {
 	}
 }
 
+// UpdateObjectTags replaces the tags of an object version within the limits of
+// the S3 tagging API. An empty set removes them.
 func (s *Service) UpdateObjectTags(ctx context.Context, bucket, key, versionID string, tags map[string]string) error {
+	if err := ValidateObjectTags(tags); err != nil {
+		return err
+	}
 	unlock, err := s.keyLocks.lock(ctx, bucket, key)
 	if err != nil {
 		return err
@@ -339,7 +347,7 @@ func (s *Service) deleteObjectVersion(ctx context.Context, bucket domain.Bucket,
 			return DeleteObjectResult{}, err
 		}
 		if err := s.restoreLatestObjectVersion(ctx, bucket, key); err != nil {
-			return DeleteObjectResult{}, err
+			return DeleteObjectResult{VersionID: object.VersionID, DeleteMarker: true, Removed: true}, err
 		}
 		return DeleteObjectResult{VersionID: object.VersionID, DeleteMarker: true}, nil
 	}
@@ -370,7 +378,7 @@ func (s *Service) deleteObjectVersion(ctx context.Context, bucket domain.Bucket,
 	}
 	if isCurrent {
 		if err := s.restoreLatestObjectVersion(ctx, bucket, key); err != nil {
-			return DeleteObjectResult{}, err
+			return DeleteObjectResult{VersionID: object.VersionID, Removed: true}, err
 		}
 	}
 	return DeleteObjectResult{VersionID: object.VersionID}, nil

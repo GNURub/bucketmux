@@ -68,7 +68,7 @@ func (s *Service) deleteNullVersion(ctx context.Context, bucket domain.Bucket, k
 	}
 	if bucket.VersioningEnabled {
 		if err := s.restoreLatestObjectVersion(ctx, bucket, key); err != nil {
-			return DeleteObjectResult{}, err
+			return DeleteObjectResult{VersionID: nullVersionID, Removed: true}, err
 		}
 	}
 	return DeleteObjectResult{VersionID: nullVersionID}, nil

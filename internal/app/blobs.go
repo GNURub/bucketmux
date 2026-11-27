@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"path"
@@ -60,6 +61,14 @@ const (
 	blobCleanupFlushEvery  = time.Second
 	// blobCleanupDrainLimit bounds how many cleanups one drain attempts.
 	blobCleanupDrainLimit = 1000
+
+	// blobReclaimWait bounds how long a write that would otherwise be refused
+	// waits for pending cleanups, and blobReclaimFallbackWait one that could
+	// spill over to a lower priority provider.
+	blobReclaimWait         = 5 * time.Second
+	blobReclaimFallbackWait = time.Second
+	blobReclaimPollMin      = 20 * time.Millisecond
+	blobReclaimPollMax      = 250 * time.Millisecond
 )
 
 // writeBlob records the intent of one new generation and uploads it under a
@@ -133,6 +142,12 @@ func (s *Service) uploadBlob(ctx context.Context, account domain.ProviderAccount
 		err = s.Store.SetBlobIntentLocation(context.WithoutCancel(ctx), intent.ID, stored.RemoteBucket, stored.RemoteKey)
 	}
 	if err != nil {
+		if moved {
+			// The intent may still name the planned location, so the blob where
+			// the provider really put it gets a cleanup of its own.
+			s.scheduleBlobCleanup(ctx, intent, intent.ID+"-moved", 0)
+			signalWorker(s.blobCleanupWake)
+		}
 		s.discardBlob(ctx, intent)
 		return domain.StoredObject{}, intent, fmt.Errorf("record blob location: %w", err)
 	}
@@ -242,41 +257,267 @@ func (s *Service) abandonUpload(ctx context.Context, reservationID string, size 
 	s.discardBlob(ctx, intent)
 }
 
+// reclaimMode says what a write may do about capacity that pending cleanups
+// still hold.
+type reclaimMode int
+
+const (
+	// reclaimOrRefuse: no other provider can take the write.
+	reclaimOrRefuse reclaimMode = iota
+	// reclaimBeforeSpillOver: only a provider of a lower priority can.
+	reclaimBeforeSpillOver
+	// reclaimNever: an equally preferred provider can, so nothing is waited for.
+	reclaimNever
+)
+
+// reclaimBudget accumulates how long one write has waited for cleanups.
+type reclaimBudget struct{ spent time.Duration }
+
+// reclaimModeFor decides what the write of input may do when primary refused its
+// reservation.
+func (s *Service) reclaimModeFor(ctx context.Context, input domain.PutObjectInput, primary domain.ProviderAccount, excluded map[string]bool) reclaimMode {
+	without := maps.Clone(excluded)
+	without[primary.ID] = true
+	other, err := s.Router.Choose(ctx, input, without)
+	switch {
+	case err != nil:
+		return reclaimOrRefuse
+	case other.Priority <= primary.Priority:
+		return reclaimNever
+	default:
+		return reclaimBeforeSpillOver
+	}
+}
+
+// placementAttempt is the planned write of an object to one provider.
+type placementAttempt struct {
+	account     domain.ProviderAccount
+	input       domain.PutObjectInput
+	intent      domain.BlobCleanup
+	reservation domain.ProviderReservation
+}
+
+func (s *Service) planAttempt(account domain.ProviderAccount, input domain.PutObjectInput) (placementAttempt, error) {
+	reservation := domain.ProviderReservation{ID: randomIdentifier("res-", 12), ProviderAccountID: account.ID, Bytes: input.Size, ExpiresAt: time.Now().UTC().Add(time.Hour)}
+	planned, intent, err := s.planBlob(account, input)
+	return placementAttempt{account: account, input: planned, intent: intent, reservation: reservation}, err
+}
+
+func (a placementAttempt) marginBytes() int64 {
+	return max(intSetting(a.account.Settings, "quota_margin_bytes"), intSetting(a.account.Settings, "min_free_bytes"))
+}
+
+func (a placementAttempt) monthlyLimitBytes() int64 {
+	return intSetting(a.account.Settings, "monthly_upload_quota_bytes")
+}
+
+// routerChooses reports whether the router now places input on one of wanted.
+func (s *Service) routerChooses(ctx context.Context, input domain.PutObjectInput, excluded map[string]bool, wanted []string) func() (bool, error) {
+	return func() (bool, error) {
+		chosen, _, err := s.Router.ChooseWithShortfall(ctx, input, excluded)
+		return err == nil && slices.Contains(wanted, chosen.ID), nil
+	}
+}
+
+// reclaimPassedOver is the last resort of a write that nobody else can take. In
+// one wait, within what is left of the budget, it reclaims for the passed over
+// attempts and for the short providers. It returns the index of the attempt whose
+// capacity it reserved, or -1, also when shortReady ended the wait.
+func (s *Service) reclaimPassedOver(ctx context.Context, waited *reclaimBudget, attempts []placementAttempt, short []string, shortReady func() (bool, error)) (int, error) {
+	won := -1
+	reserve := func() (bool, error) {
+		for i, attempt := range attempts {
+			reserved, err := s.Store.ReserveProviderCapacityForBlob(ctx, attempt.reservation, attempt.marginBytes(), attempt.monthlyLimitBytes(), time.Now().UTC().Format("2006-01"), &attempt.intent)
+			if err != nil {
+				return false, err
+			}
+			if reserved {
+				won = i
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	providerIDs := slices.Clone(short)
+	for _, attempt := range attempts {
+		providerIDs = append(providerIDs, attempt.account.ID)
+	}
+	err := s.reclaimCapacity(ctx, waited, reclaimOrRefuse, providerIDs, func() (bool, error) {
+		if reserved, err := reserve(); err != nil || reserved || len(short) == 0 {
+			return reserved, err
+		}
+		return shortReady()
+	})
+	if err == nil && won < 0 {
+		// Another instance may have released the bytes since the refusal.
+		_, err = reserve()
+	}
+	return won, err
+}
+
 // reserveCapacity reserves capacity and records intent, when given, with it.
 // Deleted objects release their bytes only when the cleanup worker ran, so a
-// refusal first runs the pending cleanups of the provider.
-func (s *Service) reserveCapacity(ctx context.Context, reservation domain.ProviderReservation, marginBytes, monthlyLimitBytes int64, intent *domain.BlobCleanup) (bool, error) {
+// refusal first reclaims them, as far as mode allows. A nil mode is
+// reclaimOrRefuse.
+func (s *Service) reserveCapacity(ctx context.Context, waited *reclaimBudget, mode func() reclaimMode, reservation domain.ProviderReservation, marginBytes, monthlyLimitBytes int64, intent *domain.BlobCleanup) (bool, error) {
 	reserve := func() (bool, error) {
 		return s.Store.ReserveProviderCapacityForBlob(ctx, reservation, marginBytes, monthlyLimitBytes, time.Now().UTC().Format("2006-01"), intent)
 	}
 	reserved, err := reserve()
-	if err != nil || reserved || !s.reclaimCapacity(ctx, reservation.ProviderAccountID) {
+	if err != nil || reserved {
 		return reserved, err
 	}
+	allowed := reclaimOrRefuse
+	if mode != nil {
+		allowed = mode()
+	}
+	if allowed == reclaimNever {
+		signalWorker(s.blobCleanupWake)
+		return false, nil
+	}
+	if err := s.reclaimCapacity(ctx, waited, allowed, []string{reservation.ProviderAccountID}, func() (bool, error) {
+		reserved, err = reserve()
+		return reserved, err
+	}); err != nil || reserved {
+		return reserved, err
+	}
+	// Another instance may have released the bytes since the refusal.
 	return reserve()
 }
 
-// reclaimCapacity runs the cleanups that still hold bytes of the providers and
-// reports whether there were any. Cleanups that another instance claimed cannot
-// be waited for.
-func (s *Service) reclaimCapacity(ctx context.Context, providerIDs ...string) bool {
-	reclaimable := map[string]bool{}
-	for _, id := range providerIDs {
-		found, err := s.Store.HasReclaimableBlobCleanups(ctx, id)
-		if err != nil {
-			s.recordWorkerFailure(blobCleanupWorkerName, err)
-		} else if found {
-			reclaimable[id] = true
+// reclaimCapacity waits for the cleanups that still hold bytes of the providers,
+// running the ones nobody claimed, until enough reports success, nothing more
+// will be released or the wait ends. Cleanups that this or another instance
+// already runs are waited for too. The wait is bounded as a whole, over every
+// call sharing waited; it never extends to the deletes themselves, which finish
+// on their own. It fails only when ctx ended or enough failed.
+//
+// A cleanup claimed by an instance that died stays claimed for blobCleanupLease,
+// longer than this wait, so writes needing its bytes are refused until then.
+func (s *Service) reclaimCapacity(ctx context.Context, waited *reclaimBudget, mode reclaimMode, providerIDs []string, enough func() (bool, error)) error {
+	limit := cmp.Or(s.reclaimWaitFor, blobReclaimWait)
+	if mode == reclaimBeforeSpillOver {
+		limit = cmp.Or(s.reclaimFallbackWaitFor, blobReclaimFallbackWait)
+		// What already outlasted such a wait is not waited for again.
+		providerIDs = slices.DeleteFunc(slices.Clone(providerIDs), func(id string) bool {
+			_, stalled := s.cleanupStalled.Load(id)
+			return stalled
+		})
+	}
+	full := limit
+	limit -= waited.spent
+	if limit <= 0 || len(providerIDs) == 0 {
+		signalWorker(s.blobCleanupWake)
+		return ctx.Err()
+	}
+	started := time.Now()
+	defer func() { waited.spent += time.Since(started) }()
+	waitCtx, stopWaiting := context.WithTimeout(ctx, limit)
+	defer stopWaiting()
+	// Canceled on return: a run finishes its claimed batch and claims no more.
+	runCtx, stopRuns := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopRuns()
+
+	pending := func() (total int64) {
+		for _, id := range providerIDs {
+			size, err := s.Store.ReclaimableBlobBytes(waitCtx, id)
+			if err != nil {
+				if waitCtx.Err() == nil {
+					s.recordWorkerFailure(blobCleanupWorkerName, err)
+				}
+				continue
+			}
+			total += size
+		}
+		return total
+	}
+	last := pending()
+	if last == 0 {
+		return ctx.Err()
+	}
+	ran := make(chan struct{}, 1)
+	run := func() {
+		for _, id := range providerIDs {
+			s.startCleanupRun(runCtx, id, ran)
 		}
 	}
-	if len(reclaimable) == 0 {
-		return false
+	run()
+	poll := blobReclaimPollMin
+	timer := time.NewTimer(poll)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ran:
+		case <-timer.C:
+			// Only the timer starts runs again: one that finds everything claimed
+			// elsewhere ends at once.
+			run()
+			poll = min(2*poll, blobReclaimPollMax)
+			timer.Reset(poll)
+		case <-waitCtx.Done():
+			// What a short leftover of the budget saw does not show a stall.
+			if ctx.Err() == nil && mode == reclaimBeforeSpillOver && limit >= full/2 {
+				for _, id := range providerIDs {
+					s.cleanupStalled.Store(id, struct{}{})
+				}
+			}
+			return ctx.Err()
+		}
+		current := pending()
+		if waitCtx.Err() != nil {
+			continue
+		}
+		if current < last || current == 0 {
+			if ok, err := enough(); err != nil || ok {
+				return err
+			}
+			if current == 0 {
+				return nil
+			}
+		}
+		last = current
 	}
-	err := s.drainBlobCleanups(ctx, time.Now().UTC(), func(job domain.BlobCleanup) bool { return reclaimable[job.ProviderAccountID] })
-	if err != nil {
-		s.recordWorkerFailure(blobCleanupWorkerName, err)
+}
+
+// startCleanupRun drains the due cleanups of a provider in the background,
+// unless a batch of it is already running. It signals ran when it ends.
+func (s *Service) startCleanupRun(ctx context.Context, providerID string, ran chan<- struct{}) {
+	unlock, free := s.cleanupLock.tryLock(providerID, "")
+	if !free {
+		return
 	}
-	return true
+	s.backgroundMu.Lock()
+	defer s.backgroundMu.Unlock()
+	if s.closed {
+		unlock()
+		return
+	}
+	s.background.Go(func() {
+		defer func() {
+			select {
+			case ran <- struct{}{}:
+			default:
+			}
+		}()
+		defer s.releaseCleanups(providerID, unlock)
+		s.recordWorkerFailure(blobCleanupWorkerName, withoutCancellation(s.drainLockedBlobCleanups(ctx, time.Now().UTC(), providerID)))
+	})
+}
+
+// withoutCancellation drops the cancellations from err, keeping every other
+// error joined with them.
+func withoutCancellation(err error) error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var kept []error
+		for _, each := range joined.Unwrap() {
+			kept = append(kept, withoutCancellation(each))
+		}
+		return errors.Join(kept...)
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
 // runBlobCleanups attempts freshly enqueued cleanups right away. Failures stay
@@ -312,93 +553,155 @@ func (s *Service) claimAndRunBlobCleanup(ctx context.Context, job domain.BlobCle
 const blobCleanupWorkerName = "blob-cleanup"
 
 // StartBlobCleanupWorker runs the cleanups that index changes enqueue, as soon
-// as they wake it, retries failed ones and reclaims abandoned uploads.
+// as they wake it, retries failed ones and reclaims abandoned uploads. Each
+// provider has its own batches, so a slow one delays no other.
 func (s *Service) StartBlobCleanupWorker(ctx context.Context) {
-	// Set after a batch that took everything due: what arrived meanwhile has
-	// woken the worker again and gathers until then.
-	caughtUp := false
+	var batches sync.WaitGroup
+	defer batches.Wait()
+	// Set once batches were started: what arrived meanwhile has woken the worker
+	// again and gathers until then.
+	dispatched := false
 	s.runDurableWorker(ctx, durableWorker{
 		settle:   cmp.Or(s.blobCleanupSettleFor, blobCleanupSettle),
 		name:     blobCleanupWorkerName,
 		interval: cmp.Or(s.blobCleanupEvery, blobCleanupWorkerInterval),
 		wake:     s.blobCleanupWake,
 		claim: func(ctx context.Context) (durableWorkItem, bool, error) {
-			if caughtUp {
-				caughtUp = false
+			if dispatched {
+				dispatched = false
 				return durableWorkItem{}, false, nil
 			}
-			// Never wait here: the claim lease of the coordinator is held.
-			unlock, free := s.cleanupLock.tryLock("", "")
-			if !free {
-				return durableWorkItem{}, false, nil
-			}
-			claimed, _, err := s.claimCleanupBatch(ctx, time.Now().UTC(), blobCleanupBatch, nil)
-			if err != nil || len(claimed) == 0 {
-				unlock()
+			start, err := s.claimProviderBatches(ctx)
+			if len(start) == 0 {
 				return durableWorkItem{}, false, err
 			}
+			s.recordWorkerFailure(blobCleanupWorkerName, err)
 			return durableWorkItem{run: func(ctx context.Context) error {
-				defer unlock()
-				ctx, cancel := context.WithTimeout(ctx, blobCleanupLease)
-				defer cancel()
-				caughtUp = len(claimed) < blobCleanupBatch
-				return s.executeBlobCleanups(ctx, claimed)
+				dispatched = true
+				for _, run := range start {
+					batches.Go(func() { run(ctx) })
+				}
+				return nil
 			}}, true, nil
 		},
 	})
 }
 
-// lockCleanups serialises the batches of this process, so that draining the
-// outbox also waits for the batch that is already running. Unlocking wakes the
-// worker, which skips its turn while the lock is held.
-func (s *Service) lockCleanups(ctx context.Context) (func(), error) {
-	unlock, err := s.cleanupLock.lock(ctx, "", "")
+// claimProviderBatches claims one batch of every provider that has due cleanups
+// and no batch running. Each returned function runs such a batch, and the
+// further ones while they are full, and then releases the provider.
+func (s *Service) claimProviderBatches(ctx context.Context) ([]func(context.Context), error) {
+	due, err := s.Store.ListDueBlobCleanupProviders(ctx, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
-	return func() {
-		unlock()
-		signalWorker(s.blobCleanupWake)
-	}, nil
+	var start []func(context.Context)
+	var failures []error
+	for _, providerID := range due {
+		// Never wait here: the claim lease of the coordinator is held.
+		unlock, free := s.cleanupLock.tryLock(providerID, "")
+		if !free {
+			continue
+		}
+		claimed, _, err := s.claimCleanupBatch(ctx, time.Now().UTC(), providerID, nil)
+		if err != nil || len(claimed) == 0 {
+			unlock()
+			failures = append(failures, err)
+			continue
+		}
+		start = append(start, func(ctx context.Context) {
+			defer s.releaseCleanups(providerID, unlock)
+			for {
+				batch, cancel := context.WithTimeout(ctx, blobCleanupLease)
+				err := s.executeBlobCleanups(batch, claimed)
+				cancel()
+				if err != nil {
+					s.recordWorkerFailure(blobCleanupWorkerName, err)
+					return
+				}
+				if len(claimed) < blobCleanupBatch || ctx.Err() != nil {
+					return
+				}
+				claimed, _, err = s.claimCleanupBatch(ctx, time.Now().UTC(), providerID, nil)
+				if err != nil || len(claimed) == 0 {
+					s.recordWorkerFailure(blobCleanupWorkerName, err)
+					return
+				}
+			}
+		})
+	}
+	return start, errors.Join(failures...)
 }
 
-// claimCleanupBatch claims up to limit cleanups that are due at now and, when
-// want is given, accepted by it. It also reports whether it found any due.
-func (s *Service) claimCleanupBatch(ctx context.Context, now time.Time, limit int, want func(domain.BlobCleanup) bool) ([]domain.BlobCleanup, bool, error) {
-	scan := limit
-	if want != nil {
-		scan = blobCleanupDrainLimit
+// lockCleanups takes the turn of a provider, so that draining its outbox also
+// waits for the batch that is already running.
+func (s *Service) lockCleanups(ctx context.Context, providerID string) (func(), error) {
+	unlock, err := s.cleanupLock.lock(ctx, providerID, "")
+	if err != nil {
+		return nil, err
 	}
-	due, err := s.Store.ListDueBlobCleanups(ctx, now, scan)
+	return func() { s.releaseCleanups(providerID, unlock) }, nil
+}
+
+// releaseCleanups ends the turn of a provider. It wakes the worker, which skips
+// a provider whose turn is taken.
+func (s *Service) releaseCleanups(providerID string, unlock func()) {
+	s.cleanupStalled.Delete(providerID)
+	unlock()
+	signalWorker(s.blobCleanupWake)
+}
+
+// claimCleanupBatch claims a batch of the cleanups of a provider that are due at
+// now, leaving out the attempted ones. It also reports whether it found any due.
+func (s *Service) claimCleanupBatch(ctx context.Context, now time.Time, providerID string, attempted map[string]bool) ([]domain.BlobCleanup, bool, error) {
+	due, err := s.Store.ListDueBlobCleanups(ctx, providerID, now, blobCleanupBatch+len(attempted))
 	if err != nil {
 		return nil, false, err
 	}
-	if want != nil {
-		due = slices.DeleteFunc(due, func(job domain.BlobCleanup) bool { return !want(job) })
-		due = due[:min(len(due), limit)]
-	}
+	due = slices.DeleteFunc(due, func(job domain.BlobCleanup) bool { return attempted[job.ID] })
+	due = due[:min(len(due), blobCleanupBatch)]
 	claimed, err := s.Store.ClaimBlobCleanups(ctx, due, time.Now().UTC().Add(blobCleanupLease))
 	return claimed, len(due) > 0, err
 }
 
-// RunDueBlobCleanups processes every cleanup that is due at now. When it
-// returns, no batch of this process that started before it is still running.
+// RunDueBlobCleanups processes every cleanup that is due at now, each provider
+// on its own. When it returns, no batch of this process that started before it
+// is still running.
 func (s *Service) RunDueBlobCleanups(ctx context.Context, now time.Time) error {
-	return s.drainBlobCleanups(ctx, now, nil)
+	// Read first: a batch that claims between both reads still holds its turn.
+	providers := s.cleanupLock.heldBuckets()
+	due, err := s.Store.ListDueBlobCleanupProviders(ctx, now)
+	if err != nil {
+		return err
+	}
+	providers = append(providers, due...)
+	slices.Sort(providers)
+	providers = slices.Compact(providers)
+	failures := make([]error, len(providers))
+	var drains sync.WaitGroup
+	for i, providerID := range providers {
+		drains.Go(func() { failures[i] = s.drainBlobCleanups(ctx, now, providerID) })
+	}
+	drains.Wait()
+	return errors.Join(failures...)
 }
 
-func (s *Service) drainBlobCleanups(ctx context.Context, now time.Time, want func(domain.BlobCleanup) bool) error {
-	unlock, err := s.lockCleanups(ctx)
+func (s *Service) drainBlobCleanups(ctx context.Context, now time.Time, providerID string) error {
+	unlock, err := s.lockCleanups(ctx, providerID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	return s.drainLockedBlobCleanups(ctx, now, providerID)
+}
+
+// drainLockedBlobCleanups is drainBlobCleanups for the holder of the turn.
+func (s *Service) drainLockedBlobCleanups(ctx context.Context, now time.Time, providerID string) error {
 	var failures []error
 	// Each cleanup runs once: a failed one may still be due at now.
 	attempted := map[string]bool{}
-	fresh := func(job domain.BlobCleanup) bool { return !attempted[job.ID] && (want == nil || want(job)) }
 	for len(attempted) < blobCleanupDrainLimit {
-		claimed, due, err := s.claimCleanupBatch(ctx, now, blobCleanupBatch, fresh)
+		claimed, due, err := s.claimCleanupBatch(ctx, now, providerID, attempted)
 		if err != nil {
 			return errors.Join(append(failures, err)...)
 		}
@@ -408,16 +711,24 @@ func (s *Service) drainBlobCleanups(ctx context.Context, now time.Time, want fun
 		for _, job := range claimed {
 			attempted[job.ID] = true
 		}
-		// Claimed cleanups finish even if the caller gives up meanwhile.
-		run, cancel := context.WithTimeout(context.WithoutCancel(ctx), blobCleanupTimeout)
-		failures = append(failures, s.executeBlobCleanups(run, claimed))
-		cancel()
+		failures = append(failures, s.runClaimedCleanups(ctx, claimed))
 		if ctx.Err() != nil {
 			failures = append(failures, ctx.Err())
 			break
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// runClaimedCleanups runs a batch to its end even if the caller gives up
+// meanwhile. Only the service closing cancels it.
+func (s *Service) runClaimedCleanups(ctx context.Context, claimed []domain.BlobCleanup) error {
+	run, cancel := context.WithTimeout(context.WithoutCancel(ctx), blobCleanupTimeout)
+	defer cancel()
+	if s.closing != nil {
+		defer context.AfterFunc(s.closing, cancel)()
+	}
+	return s.executeBlobCleanups(run, claimed)
 }
 
 // executeBlobCleanups runs claimed cleanups with bounded concurrency and

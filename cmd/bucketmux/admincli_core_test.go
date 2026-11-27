@@ -31,7 +31,7 @@ func TestAdminMainErrorsGoToStderr(t *testing.T) {
 		{"unknown resource", []string{"nope"}, `unknown admin resource "nope"`},
 		{"http error", []string{"providers"}, "boom"},
 		{"apply without file", []string{"apply"}, "usage: bucketmux admin apply"},
-		{"trailing argument", []string{"inventory", "extra-sentinel"}, "unexpected argument"},
+		{"trailing argument", []string{"cost", "extra-sentinel"}, "unexpected argument"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

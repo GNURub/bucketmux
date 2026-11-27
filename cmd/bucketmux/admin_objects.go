@@ -24,6 +24,28 @@ func (c *adminCLI) objects(ctx context.Context, args []string) error {
 		return c.uploadObject(ctx, rest)
 	case "download":
 		return c.downloadObject(ctx, rest)
+	case "presign":
+		return c.presignObject(ctx, rest)
+	case "versions":
+		return c.listVersions(ctx, rest)
+	case "delete-version":
+		return c.deleteVersion(ctx, rest)
+	case "retention":
+		return c.showObject(ctx, "objects retention", retentionPath, rest)
+	case "set-retention":
+		return c.setRetention(ctx, rest)
+	case "legal-hold":
+		return c.showObject(ctx, "objects legal-hold", legalHoldPath, rest)
+	case "set-legal-hold":
+		return c.setLegalHold(ctx, rest)
+	case "tags":
+		return c.showObject(ctx, "objects tags", objectTagsPath, rest)
+	case "set-tags":
+		return c.changeTags(ctx, "objects set-tags", rest, true)
+	case "delete-tags":
+		return c.changeTags(ctx, "objects delete-tags", rest, false)
+	case "repair":
+		return c.repairObject(ctx, rest)
 	default:
 		return errors.New("unknown objects command (run 'bucketmux admin help')")
 	}
@@ -53,7 +75,7 @@ func (c *adminCLI) listObjects(ctx context.Context, args []string) error {
 	if *bucket == "" {
 		return errors.New("objects list requires --bucket")
 	}
-	// The server silently replaces out-of-range limits with 500.
+	// Checked before any request, and naming the flag.
 	if *limit < 1 || *limit > 1000 {
 		return errors.New("--limit must be between 1 and 1000")
 	}

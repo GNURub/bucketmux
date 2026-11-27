@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,6 +26,10 @@ func (c *adminCLI) buckets(ctx context.Context, args []string) error {
 		return c.saveBucket(ctx, rest, true)
 	case "delete":
 		return c.deleteBucket(ctx, rest)
+	case "lifecycle":
+		return c.bucketLifecycle(ctx, rest)
+	case "notifications":
+		return c.bucketNotifications(ctx, rest)
 	default:
 		return errors.New("unknown buckets command (run 'bucketmux admin help')")
 	}
@@ -92,10 +97,7 @@ func (c *adminCLI) saveBucket(ctx context.Context, args []string, edit bool) err
 	retentionMode := flags.String("retention-mode", "", "")
 	retentionDays := flags.Int("retention-days", 0, "")
 	replicateTo := flags.String("replicate-to", "", "")
-	yes := new(bool)
-	if edit {
-		yes = flags.Bool("yes", false, "")
-	}
+	yes := flags.Bool("yes", false, "")
 	if err := parseAdminFlags(flags, rest); err != nil {
 		return err
 	}
@@ -143,12 +145,9 @@ func (c *adminCLI) saveBucket(ctx context.Context, args []string, edit bool) err
 		// The server trims and deduplicates ids; "" clears replication.
 		"replicate-to": {"replication_provider_ids", splitList(*replicateTo)},
 	}
-	if !*yes {
-		disables := changed["versioning"] && !*versioning && current["versioning_enabled"] == true ||
-			changed["trash"] && !*trash && current["trash_enabled"] == true
-		if disables {
-			return errors.New("this edit disables versioning or trash, which stops protecting deleted and overwritten objects; pass --yes to confirm")
-		}
+	before, err := typedBucket(current)
+	if err != nil {
+		return err
 	}
 	for flagName := range changed {
 		current[values[flagName].field] = values[flagName].value
@@ -161,7 +160,29 @@ func (c *adminCLI) saveBucket(ctx context.Context, args []string, edit bool) err
 		}
 		current["versioning_enabled"] = true
 	}
-	return c.postJSON(ctx, bucketsPath, current)
+	if !*yes {
+		after, err := typedBucket(current)
+		if err != nil {
+			return err
+		}
+		if !edit {
+			before = domain.Bucket{}
+		}
+		if err := needsYes(domain.BucketReplacementRisks(before, after)); err != nil {
+			return err
+		}
+	}
+	body, err := json.Marshal(current)
+	if err != nil {
+		return err
+	}
+	// An edit replaces the whole record, so it only applies to the record that
+	// was read.
+	query := url.Values{}
+	if updated, ok := current["updated_at"].(string); ok && edit && !before.UpdatedAt.IsZero() {
+		query.Set("if_updated_at", updated)
+	}
+	return c.show(ctx, adminRequest{method: http.MethodPost, path: bucketsPath, query: query, body: body})
 }
 
 func splitList(raw string) []string {

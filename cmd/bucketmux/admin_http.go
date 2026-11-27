@@ -142,6 +142,10 @@ func (c *adminCLI) get(ctx context.Context, path string, out any) error {
 	if err != nil {
 		return err
 	}
+	return decodeResponse(body, out)
+}
+
+func decodeResponse(body []byte, out any) error {
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("decode admin API response: %w", err)
 	}

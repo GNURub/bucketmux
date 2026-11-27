@@ -40,15 +40,14 @@ type HookPayload struct {
 	Timestamp         time.Time `json:"timestamp"`
 }
 
-func (s *Service) UpsertHookFromAdmin(ctx context.Context, hook domain.Hook) error {
+// normalizeHook returns hook as it is stored, with the defaults of the omitted
+// fields.
+func normalizeHook(hook domain.Hook) domain.Hook {
 	hook.ID = strings.TrimSpace(hook.ID)
 	hook.Name = strings.TrimSpace(hook.Name)
 	hook.URL = strings.TrimSpace(hook.URL)
 	hook.Method = strings.ToUpper(strings.TrimSpace(hook.Method))
 	hook.Headers = normalizeHookHeaders(hook.Headers)
-	if err := validateHook(hook); err != nil {
-		return err
-	}
 	if hook.Name == "" {
 		hook.Name = hook.ID
 	}
@@ -60,6 +59,14 @@ func (s *Service) UpsertHookFromAdmin(ctx context.Context, hook domain.Hook) err
 	}
 	if len(hook.Events) == 0 {
 		hook.Events = []string{domain.HookEventObjectCreated}
+	}
+	return hook
+}
+
+func (s *Service) UpsertHookFromAdmin(ctx context.Context, hook domain.Hook) error {
+	hook = normalizeHook(hook)
+	if err := validateHook(hook); err != nil {
+		return err
 	}
 	if len(hook.Headers) > 0 {
 		headersJSON, err := json.Marshal(hook.Headers)

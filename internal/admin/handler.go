@@ -49,7 +49,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !h.authorized(r) {
+	actor, authenticated := h.authenticate(r)
+	if !authenticated {
 		if h.oidc != nil && h.oidc.enabled() && strings.Contains(r.Header.Get("Accept"), "text/html") {
 			http.Redirect(w, r, "/admin/login", http.StatusFound)
 			return
@@ -58,6 +59,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusUnauthorized, "unauthorized", "Admin credentials are required")
 		return
 	}
+	r = r.WithContext(app.WithAuditActor(r.Context(), actor))
 	if isMutatingMethod(r.Method) && !h.sameOriginRequest(r) {
 		writeProblem(w, http.StatusForbidden, "cross-site-request", "Cross-site admin mutations are forbidden")
 		return
@@ -67,7 +69,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch path {
 		case "/upload":
 			limit = h.svc.Config.Server.MaxUploadBytes + (1 << 20)
-		case "/api/wasm-plugins", "/api/wasm-plugins/validate", "/api/declarative/apply":
+		case "/api/wasm-plugins", "/api/wasm-plugins/validate", "/api/declarative/apply", "/api/declarative/plan":
 			pluginLimit := h.svc.Config.WASMPlugins.MaxModuleBytes*4/3 + (1 << 20)
 			if pluginLimit > limit {
 				limit = pluginLimit
@@ -138,6 +140,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.repairObject(w, r)
 	case path == "/api/declarative/apply":
 		h.applyDeclarativeConfig(w, r)
+	case path == "/api/declarative/plan":
+		h.planDeclarativeConfig(w, r)
 	case path == "/openapi.json" || path == "/api/openapi.json":
 		h.openapi(w, r)
 	case path == "/api/hooks":
@@ -174,6 +178,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.searchEmbeddings(w, r)
 	case path == "/api/objects":
 		h.objects(w, r)
+	case path == "/api/object-tags":
+		h.objectTags(w, r)
+	case path == "/api/object-versions":
+		h.objectVersions(w, r)
+	case path == "/api/object-retention":
+		h.objectRetention(w, r)
+	case path == "/api/object-legal-hold":
+		h.objectLegalHold(w, r)
+	case path == "/api/multipart-uploads":
+		h.multipartUploads(w, r)
+	case path == "/api/audit-events":
+		h.auditEvents(w, r)
 	case path == "/api/objects/presign":
 		h.presignObjectURL(w, r)
 	case path == "/api/migrations":
@@ -183,20 +199,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) authorized(r *http.Request) bool {
-	if h.oidc != nil && h.oidc.authorized(r) {
-		return true
+// authenticate returns the audit name of the identity of a request.
+func (h *Handler) authenticate(r *http.Request) (string, bool) {
+	if h.oidc != nil {
+		if actor, ok := h.oidc.actor(r); ok {
+			return actor, true
+		}
 	}
 	if h.svc.Config.Admin.Username == "" || h.svc.Config.Admin.Password == "" {
-		return false
+		return "", false
 	}
 	user, pass, ok := r.BasicAuth()
 	if !ok {
-		return false
+		return "", false
 	}
 	userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(h.svc.Config.Admin.Username))
 	passMatch := subtle.ConstantTimeCompare([]byte(pass), []byte(h.svc.Config.Admin.Password))
-	return userMatch&passMatch == 1
+	return user, userMatch&passMatch == 1
 }
 
 func isMutatingMethod(method string) bool {
@@ -355,7 +374,12 @@ func (h *Handler) uploadObjectFromForm(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	object, err := h.svc.PutObject(r.Context(), domain.PutObjectInput{Bucket: bucket, Key: key, Size: header.Size, ContentType: contentType}, file)
+	metadata, tags, err := uploadAttributes(r.MultipartForm.Value)
+	if err != nil {
+		h.uploadFormError(w, r, http.StatusBadRequest, "invalid-attributes", err.Error())
+		return
+	}
+	object, err := h.svc.PutObject(r.Context(), domain.PutObjectInput{Bucket: bucket, Key: key, Size: header.Size, ContentType: contentType, Metadata: metadata, Tags: tags}, file)
 	if err != nil {
 		if errors.Is(err, router.ErrNoProviderAvailable) {
 			h.uploadFormError(w, r, http.StatusInsufficientStorage, "no-provider-capacity", "Upload failed: no provider has enough capacity")
@@ -483,7 +507,7 @@ func (h *Handler) createHookFromForm(w http.ResponseWriter, r *http.Request) {
 		Headers: parseHookHeaderLines(r.FormValue("headers")),
 		Enabled: r.FormValue("enabled") == "on",
 	}
-	if err := h.svc.UpsertHookFromAdmin(r.Context(), hook); err != nil {
+	if err := h.upsertHook(r, hook); err != nil {
 		h.index(w, r, "Could not save hook: "+err.Error())
 		return
 	}
@@ -786,6 +810,7 @@ func (h *Handler) accessCredentials(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusBadRequest, "credential-create-failed", err.Error())
 			return
 		}
+		h.auditCredential(r, domain.AuditActionCredentialCreated, created.Credential)
 		writeJSON(w, http.StatusCreated, created)
 	default:
 		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
@@ -805,6 +830,7 @@ func (h *Handler) accessCredentialByID(w http.ResponseWriter, r *http.Request, p
 			writeProblem(w, http.StatusBadRequest, "credential-rotate-failed", err.Error())
 			return
 		}
+		h.auditCredential(r, domain.AuditActionCredentialRotated, rotated.Credential)
 		writeJSON(w, http.StatusOK, rotated)
 		return
 	}
@@ -825,12 +851,14 @@ func (h *Handler) accessCredentialByID(w http.ResponseWriter, r *http.Request, p
 			writeProblem(w, http.StatusBadRequest, "credential-update-failed", err.Error())
 			return
 		}
+		h.auditCredential(r, domain.AuditActionCredentialUpdated, credential)
 		writeJSON(w, http.StatusOK, credential)
 	case http.MethodDelete:
 		if err := h.svc.Store.DeleteAccessCredential(r.Context(), id); err != nil {
 			writeProblem(w, http.StatusInternalServerError, "credential-delete-failed", err.Error())
 			return
 		}
+		h.audit(r, domain.AuditEvent{Action: domain.AuditActionCredentialDeleted, TargetID: id})
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
@@ -842,12 +870,7 @@ func (h *Handler) trash(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
 		return
 	}
-	objects, err := h.svc.Store.ListTrashObjects(r.Context(), 200)
-	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "trash-list-failed", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, objects)
+	h.listTrash(w, r)
 }
 
 func (h *Handler) trashByID(w http.ResponseWriter, r *http.Request, path string) {
@@ -863,6 +886,7 @@ func (h *Handler) trashByID(w http.ResponseWriter, r *http.Request, path string)
 			writeProblem(w, http.StatusBadRequest, "trash-restore-failed", err.Error())
 			return
 		}
+		h.audit(r, domain.AuditEvent{Action: domain.AuditActionTrashRestored, Bucket: object.Bucket, Key: object.Key, TargetID: id})
 		writeJSON(w, http.StatusOK, objectResponseFromDomain(object))
 		return
 	}
@@ -874,10 +898,16 @@ func (h *Handler) trashByID(w http.ResponseWriter, r *http.Request, path string)
 		writeProblem(w, http.StatusBadRequest, "invalid-confirmation", `confirmation must exactly match "Purge permanently"`)
 		return
 	}
-	if err := h.svc.PurgeTrashObject(r.Context(), id); err != nil {
+	// Read first: the purge removes what names the object.
+	entry, err := h.svc.Store.GetTrashObject(r.Context(), id)
+	if err == nil {
+		err = h.svc.PurgeTrashObject(r.Context(), id)
+	}
+	if err != nil {
 		writeProblem(w, http.StatusBadRequest, "trash-purge-failed", err.Error())
 		return
 	}
+	h.audit(r, domain.AuditEvent{Action: domain.AuditActionTrashPurged, Bucket: entry.Object.Bucket, Key: entry.Object.Key, TargetID: id})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -887,6 +917,12 @@ func (h *Handler) runLifecycle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := h.svc.RunLifecycleOnce(r.Context(), time.Now().UTC())
+	// A run that failed midway may already have destroyed something.
+	detail := fmt.Sprintf("expired=%d purged=%d failures=%d", result.ExpiredObjects, result.PurgedTrash, result.Failures)
+	if err != nil {
+		detail += "; stopped by an error"
+	}
+	h.audit(r, domain.AuditEvent{Action: domain.AuditActionLifecycleRun, Detail: detail})
 	if err != nil {
 		writeProblem(w, http.StatusInternalServerError, "lifecycle-run-failed", err.Error())
 		return
@@ -966,7 +1002,7 @@ func (h *Handler) hooks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		hook := req.toDomain()
-		if err := h.svc.UpsertHookFromAdmin(r.Context(), hook); err != nil {
+		if err := h.upsertHook(r, hook); err != nil {
 			writeProblem(w, http.StatusBadRequest, "hook-upsert-failed", err.Error())
 			return
 		}
@@ -994,7 +1030,10 @@ func (h *Handler) hookDeliveries(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit, ok := queryLimit(w, r, 50, 200)
+	if !ok {
+		return
+	}
 	deliveries, err := h.svc.Store.ListHookDeliveries(r.Context(), limit)
 	if err != nil {
 		writeProblem(w, http.StatusInternalServerError, "store-error", err.Error())
@@ -1032,7 +1071,10 @@ func (h *Handler) providerHealth(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) migrations(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		limit, ok := queryLimit(w, r, 25, 100)
+		if !ok {
+			return
+		}
 		jobs, err := h.svc.Store.ListMigrationJobs(r.Context(), limit)
 		if err != nil {
 			writeProblem(w, http.StatusInternalServerError, "store-error", err.Error())
@@ -1081,13 +1123,13 @@ func (h *Handler) listAdminObjects(w http.ResponseWriter, r *http.Request) {
 	bucket := strings.TrimSpace(r.URL.Query().Get("bucket"))
 	prefix := strings.TrimLeft(r.URL.Query().Get("prefix"), "/")
 	startAfter := strings.TrimLeft(r.URL.Query().Get("start_after"), "/")
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit, ok := queryLimit(w, r, 500, maxAdminListLimit)
+	if !ok {
+		return
+	}
 	if bucket == "" {
 		writeProblem(w, http.StatusBadRequest, "missing-bucket", "bucket is required")
 		return
-	}
-	if limit <= 0 || limit > 1000 {
-		limit = 500
 	}
 	objects, err := h.svc.ListObjectsAfter(r.Context(), bucket, prefix, startAfter, limit)
 	if err != nil {
@@ -1210,11 +1252,26 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 		}
 		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
 		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
-		bucket.CreatedAt = time.Time{}
+		// Client-sent times are ignored. if_updated_at makes the upsert
+		// conditional on the record the client read.
+		bucket.CreatedAt, bucket.UpdatedAt = time.Time{}, time.Time{}
+		if expected := r.URL.Query().Get("if_updated_at"); expected != "" {
+			updated, err := time.Parse(time.RFC3339Nano, expected)
+			if err != nil || updated.IsZero() {
+				writeProblem(w, http.StatusBadRequest, "invalid-if-updated-at", "if_updated_at must be an RFC3339 time")
+				return
+			}
+			bucket.UpdatedAt = updated
+		}
 		if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
 			status := http.StatusInternalServerError
-			if errors.Is(err, app.ErrInvalidBucketState) {
+			switch {
+			case errors.Is(err, app.ErrInvalidBucketState):
 				status = http.StatusBadRequest
+			case errors.Is(err, store.ErrBucketChanged):
+				status = http.StatusConflict
+			case errors.Is(err, store.ErrNoSuchBucket):
+				status = http.StatusNotFound
 			}
 			writeProblem(w, status, "bucket-upsert-failed", err.Error())
 			return
@@ -1228,6 +1285,14 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 // bucketByName deletes an empty bucket. It cannot destroy data, so no
 // confirmation phrase is required.
 func (h *Handler) bucketByName(w http.ResponseWriter, r *http.Request, name string) {
+	if bucket, ok := strings.CutSuffix(name, "/lifecycle"); ok {
+		h.bucketLifecycle(w, r, bucket)
+		return
+	}
+	if bucket, ok := strings.CutSuffix(name, "/notifications"); ok {
+		h.bucketNotifications(w, r, bucket)
+		return
+	}
 	if r.Method != http.MethodDelete {
 		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
 		return

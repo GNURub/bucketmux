@@ -43,20 +43,20 @@ func (h *Handler) applyDeclarativeConfig(w http.ResponseWriter, r *http.Request)
 		}
 		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
 		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
-		bucket.CreatedAt = time.Time{}
+		bucket.CreatedAt, bucket.UpdatedAt = time.Time{}, time.Time{}
 		if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
 			writeProblem(w, http.StatusBadRequest, "bucket-apply-failed", err.Error())
 			return
 		}
 	}
 	for _, hookRequest := range request.Hooks {
-		if err := h.svc.UpsertHookFromAdmin(r.Context(), hookRequest.toDomain()); err != nil {
+		if err := h.upsertHook(r, hookRequest.toDomain()); err != nil {
 			writeProblem(w, http.StatusBadRequest, "hook-apply-failed", err.Error())
 			return
 		}
 	}
 	for _, pluginRequest := range request.WASMPlugins {
-		if err := h.svc.UpsertWASMPlugin(r.Context(), pluginRequest.toDomain()); err != nil {
+		if err := h.upsertWASMPlugin(r, pluginRequest.toDomain()); err != nil {
 			writeProblem(w, http.StatusBadRequest, "wasm-plugin-apply-failed", err.Error())
 			return
 		}
@@ -71,31 +71,53 @@ func (h *Handler) openapi(w http.ResponseWriter, r *http.Request) {
 	}
 	paths := map[string]any{}
 	for path, operations := range map[string][]string{
-		"/admin/api/providers":                      {"get", "post"},
-		"/admin/api/providers/{id}/test":            {"post"},
-		"/admin/api/providers/{id}/quota/reconcile": {"post"},
-		"/admin/api/provider-health":                {"get"},
-		"/admin/api/provider-quotas":                {"get"},
-		"/admin/api/alerts":                         {"get"},
-		"/admin/api/wasm-plugins":                   {"get", "post"},
-		"/admin/api/wasm-plugins/validate":          {"post"},
-		"/admin/api/wasm-plugin-jobs":               {"get"},
-		"/admin/api/embeddings":                     {"get", "post"},
-		"/admin/api/embeddings/capabilities":        {"get"},
-		"/admin/api/embeddings/search":              {"post"},
-		"/admin/api/buckets":                        {"get", "post"},
-		"/admin/api/buckets/{name}":                 {"delete"},
-		"/admin/api/hooks":                          {"get", "post"},
-		"/admin/api/objects":                        {"get", "delete"},
-		"/admin/api/migrations":                     {"get", "post"},
-		"/admin/api/inventory-jobs":                 {"get", "post"},
-		"/admin/api/repair-jobs":                    {"get", "post"},
-		"/admin/api/access-credentials":             {"get", "post"},
-		"/admin/api/trash":                          {"get"},
-		"/admin/api/placement-plan":                 {"get"},
-		"/admin/api/cost-optimizations":             {"get"},
-		"/admin/api/repair":                         {"post"},
-		"/admin/api/declarative/apply":              {"post"},
+		"/admin/api/providers":                       {"get", "post"},
+		"/admin/api/providers/{id}":                  {"delete"},
+		"/admin/api/providers/{id}/buckets":          {"get"},
+		"/admin/api/providers/{id}/cleanups/abandon": {"post"},
+		"/admin/api/providers/{id}/test":             {"post"},
+		"/admin/api/providers/{id}/quota/reconcile":  {"post"},
+		"/admin/api/provider-health":                 {"get"},
+		"/admin/api/provider-quotas":                 {"get"},
+		"/admin/api/usage":                           {"get"},
+		"/admin/api/alerts":                          {"get"},
+		"/admin/api/audit-events":                    {"get"},
+		"/admin/api/wasm-plugins":                    {"get", "post"},
+		"/admin/api/wasm-plugins/{id}":               {"delete"},
+		"/admin/api/wasm-plugins/validate":           {"post"},
+		"/admin/api/wasm-plugin-jobs":                {"get"},
+		"/admin/api/embeddings":                      {"get", "post"},
+		"/admin/api/embeddings/capabilities":         {"get"},
+		"/admin/api/embeddings/search":               {"post"},
+		"/admin/api/buckets":                         {"get", "post"},
+		"/admin/api/buckets/{name}":                  {"delete"},
+		"/admin/api/buckets/{name}/lifecycle":        {"get", "put"},
+		"/admin/api/buckets/{name}/notifications":    {"get", "put", "delete"},
+		"/admin/api/object-tags":                     {"get", "put", "delete"},
+		"/admin/api/declarative/plan":                {"post"},
+		"/admin/api/hooks":                           {"get", "post"},
+		"/admin/api/hooks/{id}":                      {"delete"},
+		"/admin/api/hook-deliveries":                 {"get"},
+		"/admin/api/objects":                         {"get", "delete"},
+		"/admin/api/objects/presign":                 {"get", "post"},
+		"/admin/api/object-versions":                 {"get", "delete"},
+		"/admin/api/object-retention":                {"get", "put"},
+		"/admin/api/object-legal-hold":               {"get", "put"},
+		"/admin/api/multipart-uploads":               {"get", "delete"},
+		"/admin/api/migrations":                      {"get", "post"},
+		"/admin/api/inventory-jobs":                  {"get", "post"},
+		"/admin/api/repair-jobs":                     {"get", "post"},
+		"/admin/api/access-credentials":              {"get", "post"},
+		"/admin/api/access-credentials/{id}":         {"put", "delete"},
+		"/admin/api/access-credentials/{id}/rotate":  {"post"},
+		"/admin/api/trash":                           {"get"},
+		"/admin/api/trash/{id}":                      {"delete"},
+		"/admin/api/trash/{id}/restore":              {"post"},
+		"/admin/api/lifecycle/run":                   {"post"},
+		"/admin/api/placement-plan":                  {"get"},
+		"/admin/api/cost-optimizations":              {"get"},
+		"/admin/api/repair":                          {"post"},
+		"/admin/api/declarative/apply":               {"post"},
 	} {
 		pathItem := map[string]any{}
 		for _, operation := range operations {

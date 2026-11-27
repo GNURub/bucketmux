@@ -203,7 +203,7 @@ func (s *Service) migrateObjectToProvider(ctx context.Context, obj domain.Object
 	if minFree := intSetting(targetAccount.Settings, "min_free_bytes"); minFree > margin {
 		margin = minFree
 	}
-	reserved, err := s.reserveCapacity(ctx, reservation, margin, intSetting(targetAccount.Settings, "monthly_upload_quota_bytes"), nil)
+	reserved, err := s.reserveCapacity(ctx, &reclaimBudget{}, nil, reservation, margin, intSetting(targetAccount.Settings, "monthly_upload_quota_bytes"), nil)
 	if err != nil {
 		return err
 	}

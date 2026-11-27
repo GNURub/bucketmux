@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/gnurub/bucketmux/internal/app"
 	"github.com/gnurub/bucketmux/internal/domain"
 )
 
@@ -37,7 +39,7 @@ type notificationFilterRule struct {
 
 func (h *Handler) getBucketNotification(w http.ResponseWriter, r *http.Request, bucket string) {
 	if _, err := h.svc.Store.GetBucket(r.Context(), bucket); err != nil {
-		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	notifications, err := h.svc.Store.ListBucketNotifications(r.Context(), bucket)
@@ -75,7 +77,7 @@ func (h *Handler) getBucketNotification(w http.ResponseWriter, r *http.Request, 
 
 func (h *Handler) putBucketNotification(w http.ResponseWriter, r *http.Request, bucket string) {
 	if _, err := h.svc.Store.GetBucket(r.Context(), bucket); err != nil {
-		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	var request notificationConfiguration
@@ -86,18 +88,15 @@ func (h *Handler) putBucketNotification(w http.ResponseWriter, r *http.Request, 
 	targets := append(append(request.Queues, request.Topics...), request.CloudFunctions...)
 	var notifications []domain.BucketNotification
 	for _, target := range targets {
-		if target.ID == "" {
-			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "notification Id is required")
-			return
-		}
 		destination := firstNonEmptyString(target.Queue, target.Topic, target.CloudFunction)
 		hookID := strings.TrimPrefix(destination, "arn:bucketmux:webhook:")
 		if hookID == destination || hookID == "" {
 			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "destination must use arn:bucketmux:webhook:<hook-id>")
 			return
 		}
-		if _, err := h.svc.Store.GetHook(r.Context(), hookID); err != nil {
-			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", fmt.Sprintf("hook %q does not exist", hookID))
+		// Checked here too: a target without events yields no notification.
+		if err := h.svc.CheckNotificationTarget(r.Context(), target.ID, hookID); err != nil {
+			h.writeNotificationError(w, err)
 			return
 		}
 		prefix, suffix := "", ""
@@ -123,11 +122,23 @@ func (h *Handler) putBucketNotification(w http.ResponseWriter, r *http.Request, 
 			notifications = append(notifications, domain.BucketNotification{ID: target.ID, Bucket: bucket, HookID: hookID, Event: domainEvent, Prefix: prefix, Suffix: suffix})
 		}
 	}
-	if err := h.svc.Store.ReplaceBucketNotifications(r.Context(), bucket, notifications); err != nil {
-		h.writeObjectError(w, err)
+	if err := h.svc.SetBucketNotifications(r.Context(), bucket, notifications); err != nil {
+		h.writeNotificationError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) writeNotificationError(w http.ResponseWriter, err error) {
+	if errors.Is(err, app.ErrInvalidNotification) {
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", err.Error())
+		return
+	}
+	if errors.Is(err, app.ErrNoSuchBucket) {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		return
+	}
+	h.writeObjectError(w, err)
 }
 
 func s3EventToDomain(event string) (string, bool) {

@@ -72,7 +72,7 @@ func (h *Handler) wasmPlugins(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if err := h.svc.UpsertWASMPlugin(r.Context(), plugin); err != nil {
+		if err := h.upsertWASMPlugin(r, plugin); err != nil {
 			writeProblem(w, http.StatusBadRequest, "wasm-plugin-invalid", err.Error())
 			return
 		}
@@ -121,6 +121,7 @@ func (h *Handler) wasmPluginByID(w http.ResponseWriter, r *http.Request, id stri
 		writeProblem(w, http.StatusInternalServerError, "wasm-plugin-delete-failed", err.Error())
 		return
 	}
+	h.audit(r, domain.AuditEvent{Action: domain.AuditActionWASMPluginDeleted, TargetID: id})
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -51,6 +51,8 @@ func (c *adminCLI) providers(ctx context.Context, args []string) error {
 		return c.abandonProviderCleanups(ctx, rest)
 	case "test":
 		return c.providerAction(ctx, rest, "/test")
+	case "discover":
+		return c.discoverBuckets(ctx, rest)
 	case "reconcile":
 		return c.providerAction(ctx, rest, "/quota/reconcile")
 	default:
@@ -155,6 +157,10 @@ func (c *adminCLI) addProvider(ctx context.Context, args []string) error {
 	}
 	payload := f.values
 	payload.ID, payload.Settings = *id, f.settings
+	// New providers are enabled, as new credentials are.
+	if !visitedFlags(f.set)["enabled"] {
+		payload.Enabled = true
+	}
 	if payload.ID == "" || payload.Kind == "" || payload.Bucket == "" {
 		return errors.New("providers add requires --id, --kind and --bucket")
 	}
@@ -281,8 +287,19 @@ func (c *adminCLI) providerAction(ctx context.Context, args []string, suffix str
 	if err != nil {
 		return err
 	}
-	if err := noArguments(rest); err != nil {
+	if err := endOfCommand(rest); err != nil {
 		return err
 	}
 	return c.show(ctx, adminRequest{method: http.MethodPost, path: "/admin/api/providers/" + url.PathEscape(id) + suffix})
+}
+
+func (c *adminCLI) discoverBuckets(ctx context.Context, args []string) error {
+	id, rest, err := takeID(args, "provider id")
+	if err != nil {
+		return err
+	}
+	if err := endOfCommand(rest); err != nil {
+		return err
+	}
+	return c.show(ctx, adminRequest{method: http.MethodGet, path: "/admin/api/providers/" + url.PathEscape(id) + "/buckets"})
 }

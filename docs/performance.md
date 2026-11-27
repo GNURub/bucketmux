@@ -51,16 +51,30 @@ Overwrites retain the full correctness path: stale embeddings are invalidated, e
 
 ## Write transaction budget
 
-With the embedded database, statements queue behind each other under concurrent load, and each write transaction costs the most. The object hot paths therefore have a fixed budget, enforced by `internal/app/hotpath_test.go`:
+The object hot paths have a budget of write transactions, enforced by `internal/app/hotpath_test.go`. It counts transactions, not time.
+
+The budget holds only for a **basic bucket**: no versioning, no trash, no replication and no active hooks. Those features, WASM pipelines, failover to another provider and capacity reclaim add writes, which the test does not bound.
 
 | Request | Write transactions in the request |
 |---|---|
 | PUT (new key or unversioned overwrite) | 2: capacity reservation with the blob write intent, then the index change with the quota commit |
 | DELETE | 1: the index change, which also records the physical cleanup |
 
+Fewer write transactions do not mean the latency regression is gone. Latency is lower than before this budget was introduced, at matching CPU clock speed, but it **has not returned to the previous release**.
+
 The write intent is durable before any byte is uploaded. It is renewed while a long upload runs, and the index commit consumes it, which fails if the cleanup worker claimed it meanwhile.
 
-Physical deletes run in the cleanup worker, which index changes wake at once. It gathers further wake-ups for 100 ms, claims up to 32 cleanups in one transaction, deletes up to 4 blobs concurrently and records the results together (at least once a second while deletes are slow). Deleted bytes therefore leave the provider and its quota shortly after the response. A write that would skip or refuse a provider for lack of capacity runs that provider's pending cleanups first, as does deleting a provider.
+Physical deletes run in the cleanup worker, which index changes wake at once. It gathers further wake-ups for 100 ms. Each provider has its own batches: up to 32 cleanups claimed in one transaction, up to 4 blobs deleted concurrently, and the results recorded together (at least once a second while deletes are slow). A slow provider does not delay the cleanups of another. Deleted bytes leave the provider and its quota after the response, when the cleanup has run.
+
+A write that needs bytes held by pending cleanups reclaims them first, within one bounded wait that ends when the request is canceled:
+
+| Alternative for the write | Longest wait |
+|---|---|
+| Another provider of the same priority | none |
+| Only a lower priority provider | 1 s, after which that provider is not waited for again until one of its batches on this instance ends |
+| None | 5 s |
+
+The wait includes cleanups that are already running, here or on another replica. It bounds only the waiting: a claimed delete finishes on its own. The write transactions and provider reads around the wait are not part of the bound. Remaining limit: a replica that dies while holding a claim keeps it for the 5 minute lease, so writes that need exactly those bytes are refused until the lease ends. Deleting a provider also runs its pending cleanups first.
 
 ## Tuning guidance
 

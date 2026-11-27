@@ -87,7 +87,7 @@ func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, provide
 	if minFree := intSetting(account.Settings, "min_free_bytes"); minFree > margin {
 		margin = minFree
 	}
-	reserved, err := s.reserveCapacity(ctx, reservation, margin, intSetting(account.Settings, "monthly_upload_quota_bytes"), nil)
+	reserved, err := s.reserveCapacity(ctx, &reclaimBudget{}, nil, reservation, margin, intSetting(account.Settings, "monthly_upload_quota_bytes"), nil)
 	if err != nil {
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}

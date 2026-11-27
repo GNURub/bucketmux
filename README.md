@@ -955,6 +955,10 @@ Useful endpoints:
 | `GET /admin/api/buckets` | List buckets. |
 | `POST /admin/api/buckets` | Create or update bucket. |
 | `DELETE /admin/api/buckets/{name}` | Delete an empty bucket (`409` otherwise). |
+| `GET, PUT /admin/api/buckets/{name}/lifecycle` | Read or replace the lifecycle rules (`{"rules":[...]}`; an empty list removes them). With `expected_rules`, answers `409` if the bucket no longer has those. |
+| `GET, PUT, DELETE /admin/api/buckets/{name}/notifications` | Read, replace or remove event notifications (`{"notifications":[{"id","hook_id","events","prefix","suffix"}]}`; events are `object.created` and `object.deleted`). An `id` is listed once per distinct hook and filters. |
+| `GET, PUT, DELETE /admin/api/object-tags` | Read, replace or remove the tags of an object or version, within the S3 limits. |
+| `POST /admin/api/declarative/plan` | Report what applying the same body would lose, weaken or irreversibly lock. Writes nothing. |
 | `GET /admin/api/usage` | Storage usage by provider and bucket. |
 | `GET /admin/api/provider-health` | Provider health checks. |
 | `GET /admin/api/provider-quotas` | Configured, remote, reserved, available and monthly quota values. |
@@ -973,8 +977,17 @@ Useful endpoints:
 | `GET, POST /admin/api/repair-jobs` | Run durable integrity and replica repair scans. |
 | `GET, POST /admin/api/access-credentials` | List or create scoped S3 access keys. |
 | `POST /admin/api/access-credentials/{id}/rotate` | Atomically rotate a scoped key. |
-| `GET /admin/api/trash` | List recoverable deleted objects. |
+| `GET /admin/api/trash` | List recoverable deleted objects (`bucket`, `prefix`, `limit`). With `bucket`, the oldest entries come first; `prefix` needs `bucket`. |
 | `POST /admin/api/trash/{id}/restore` | Restore a recoverable object. |
+| `DELETE /admin/api/trash/{id}` | Purge a trash entry; needs `?confirm=Purge+permanently`. |
+| `PUT, DELETE /admin/api/access-credentials/{id}` | Update or delete a scoped key. |
+| `DELETE /admin/api/hooks/{id}` | Delete a hook. |
+| `POST /admin/api/repair` | Check and repair one object. |
+| `GET, DELETE /admin/api/object-versions` | List versions and delete markers (`bucket`, `prefix`, `key_marker`, `version_id_marker`, `limit`; the limit counts entries), or permanently delete one. |
+| `GET, PUT /admin/api/object-retention` | Read or set the retention of an object or version. |
+| `GET, PUT /admin/api/object-legal-hold` | Read, place or release a legal hold. |
+| `GET, DELETE /admin/api/multipart-uploads` | List or abort multipart uploads in progress. |
+| `GET /admin/api/audit-events` | Audit events. |
 | `POST /admin/api/lifecycle/run` | Run lifecycle expiration and trash purge now. |
 | `GET /admin/api/placement-plan` | Simulate placement and projected storage cost. |
 | `GET /admin/api/cost-optimizations` | List estimated provider savings. |
@@ -986,7 +999,7 @@ Useful endpoints:
 | `GET /admin/api/objects` | Browse indexed objects. |
 | `GET /admin/api/objects/presign` | Generate public presigned GET URL. |
 | `DELETE /admin/api/objects` | Delete object after confirmation phrase. |
-| `POST /admin/api/declarative/apply` | Apply providers, buckets and hooks from JSON/YAML through the CLI. |
+| `POST /admin/api/declarative/apply` | Apply providers, buckets, hooks and WASM plugins from JSON/YAML through the CLI. |
 | `GET /admin/openapi.json` | Fetch the OpenAPI 3.1 admin contract. |
 
 Delete object safely:
@@ -1001,40 +1014,149 @@ curl -u admin:change-me -X DELETE http://localhost:8080/admin/api/objects \
   }'
 ```
 
-The binary also manages a running server through this API. It never opens the
-database directly, so encryption and audit events keep applying:
+The routes that delete a version or abort a multipart upload, and any request
+with `bypass_governance`, need `"confirm":"Delete permanently"`. They use the same
+service paths as the S3 gateway, so Object Lock rules apply: a legal hold and
+active COMPLIANCE retention answer `409`, and so does active GOVERNANCE retention
+without `bypass_governance`. A `limit` outside the range of a listing answers
+`400`.
+
+`POST /admin/api/buckets?if_updated_at=<updated_at>` saves the bucket only while
+it still has that update time, and answers `409` otherwise. Without it, the
+request replaces the whole record.
+
+Audit events cover object, version, provider, hook and bucket deletion, move
+migrations, abandoned cleanups, retention, legal hold, multipart aborts,
+lifecycle rules and manual lifecycle runs, notifications, object tags, trash
+restore and purge, access credential changes, hook and WASM plugin changes, and
+WASM operations. A version delete that failed after removing the version is
+recorded as partially completed. The actor is the Basic Auth user, or
+`oidc:<email> (<subject>)` for an OIDC session. Events never hold secrets, hook
+URLs or headers, configuration values or tag values.
+
+## Admin CLI
+
+The binary also manages a running server through the admin API. It never opens
+the database directly, so authentication, encryption, Object Lock and audit events
+keep applying. `bucketmux admin help` lists every command and flag.
 
 ```bash
 export BUCKETMUX_ADMIN_URL=http://localhost:8080
 export ADMIN_USER=admin ADMIN_PASSWORD=change-me
-bucketmux admin providers
-bucketmux admin inventory
-bucketmux admin repairs
-bucketmux admin openapi
+bucketmux admin status
 bucketmux admin apply desired-state.yaml
 
 printf '%s' "$S3_PROVIDER_SECRET" | bucketmux admin providers add \
   --id archive --kind s3-compatible --endpoint https://s3.example.com \
-  --bucket remote-bucket --access-key AKIA... --enabled --secret-stdin
+  --bucket remote-bucket --access-key AKIA... --secret-stdin
 bucketmux admin providers list --table
 bucketmux admin buckets create images --versioning
-bucketmux admin buckets delete scratch --yes
 bucketmux admin objects upload --bucket images --file ./demo.txt
 bucketmux admin objects download --bucket images --key demo.txt --out ./copy.txt
 bucketmux admin objects delete --bucket images --key demo.txt --confirm "Delete permanently"
-bucketmux admin status
-bucketmux admin help
 ```
 
-Provider secret keys are read only from stdin (`--secret-stdin`) or from
-`BUCKETMUX_PROVIDER_SECRET_KEY` (`--secret-env`), never from arguments.
-`providers delete`, `providers abandon-cleanups` and `buckets delete` require `--yes`. So do `buckets edit` when it disables
-versioning or trash, and `apply` when it would disable them on an existing
-bucket. `apply` replaces whole bucket records, so **omitting**
-`versioning_enabled` or `trash_enabled` disables it. Flag errors never repeat the
-values you typed. `objects download` uses a short-lived
-presigned URL, so `server.public_base_url`, when set, must be reachable from the
-machine running the CLI.
+| Area | Commands |
+| --- | --- |
+| Providers | `providers list\|add\|edit\|delete\|test\|reconcile\|discover\|abandon-cleanups` |
+| Buckets | `buckets list\|create\|edit\|delete`, `buckets lifecycle get\|add\|set\|remove\|clear`, `buckets notifications get\|set\|clear` |
+| Objects | `objects list\|upload\|download\|presign\|delete\|repair\|tags\|set-tags\|delete-tags` |
+| Versions and Object Lock | `objects versions\|delete-version\|retention\|set-retention\|legal-hold\|set-legal-hold` |
+| Multipart and trash | `multipart list\|abort`, `trash list\|restore\|purge` |
+| Jobs | `migrations list\|create`, `inventory list\|create`, `repairs list\|create`, `lifecycle run` |
+| Access and hooks | `credentials list\|create\|update\|rotate\|delete`, `hooks list\|create\|edit\|delete\|deliveries` |
+| WASM and embeddings | `plugins list\|validate\|install\|delete\|jobs`, `embeddings capabilities\|list\|import\|search` |
+| Reports | `health`, `quotas`, `status`, `usage`, `alerts`, `audit`, `placement plan`, `cost`, `openapi` |
+
+`providers add`, `hooks create` and `credentials create` make **enabled**
+resources; pass `--enabled=false` to create them disabled. An enabled provider
+must pass its connection test. Edit commands only change the enabled state when
+the flag is given. `objects upload` accepts `--content-type`, and repeatable
+`--metadata name=value` and `--tag key=value`.
+
+Output is JSON; list commands accept `--table`. A command exits `0` on success
+and `1` on any failure. `-h` and `--help` print help only where a flag may appear,
+so `--key -h` names the object `-h`.
+
+### Secrets
+
+Secrets are never accepted as arguments. Provider secret keys come from stdin
+(`--secret-stdin`) or `BUCKETMUX_PROVIDER_SECRET_KEY` (`--secret-env`). Hook
+headers, written as `Name: value` lines, come from stdin or
+`BUCKETMUX_HOOK_HEADERS` the same way. `credentials create` and
+`credentials rotate` print the new secret key, which cannot be read again. Flag
+errors never repeat the values you typed.
+
+```bash
+printf 'Authorization: Bearer %s\n' "$HOOK_TOKEN" | bucketmux admin hooks create \
+  --id notify --url https://example.com/hook --event object.created --secret-stdin
+bucketmux admin credentials create --name ci --role read-only --bucket-pattern images
+```
+
+### Confirmations
+
+| Operation | Confirmation |
+| --- | --- |
+| `objects delete`, `objects delete-version`, `multipart abort` | `--confirm "Delete permanently"` |
+| `objects set-retention --bypass-governance` | `--confirm "Delete permanently"` |
+| `trash purge` | `--confirm "Purge permanently"` |
+| `migrations create --mode move` | `--confirm "Migrate permanently"` |
+| `providers delete`, `providers abandon-cleanups`, `buckets delete`, `credentials delete\|rotate`, `hooks delete`, `plugins delete`, `lifecycle run`, `buckets lifecycle remove\|clear`, `objects set-legal-hold --status off` | `--yes` |
+
+These also require `--yes`, and the error says what would happen:
+
+- `buckets create`, `buckets edit`, `buckets lifecycle add|set` and `apply`, when
+  they disable versioning or trash, shorten trash retention, shorten or remove
+  default retention (or leave COMPLIANCE), drop a replication target, remove or
+  change a lifecycle rule, add or change an **enabled** rule that expires objects
+  or purges trash (an empty prefix covers the whole bucket), or set or lengthen a
+  COMPLIANCE default retention.
+- `objects set-retention --mode COMPLIANCE`, which is irreversible.
+- `buckets notifications set|clear` and `objects set-tags|delete-tags`, when they
+  remove or change what is stored.
+
+`apply` replaces whole provider, bucket, hook and WASM plugin records, so
+**omitting** a setting clears it, and omitting `enabled` disables, also for a
+resource that the file creates. For existing providers, hooks and plugins it
+requires `--yes` when anything is disabled, cleared, removed or replaced:
+names, locations, credentials, capacity, priority, settings, hook events, URL and
+headers, or plugin module, filters, configuration, policy and limits. The server
+does the comparison (`/admin/api/declarative/plan`), so an unchanged secret or
+header does not need `--yes` and secrets are never sent back. If the comparison
+cannot be made, for example against a server without that route, nothing is
+applied without `--yes`. The comparison and the apply are separate requests.
+
+`buckets edit` and `buckets lifecycle add|set|remove|clear` fail, without
+changing anything, when the bucket or its rules changed since the CLI read them.
+All confirmations are made by the CLI; direct API calls are not asked to confirm.
+
+### Emptying a bucket
+
+`buckets delete` only removes an empty bucket. Versions, delete markers, trash
+entries, multipart uploads and pending jobs all count.
+
+```bash
+bucketmux admin multipart list --bucket docs --table
+bucketmux admin multipart abort --bucket docs --key big.bin --upload-id ID --confirm "Delete permanently"
+bucketmux admin objects versions --bucket docs --table
+bucketmux admin objects delete-version --bucket docs --key a.txt --version-id V --confirm "Delete permanently"
+bucketmux admin trash list --bucket docs --table
+bucketmux admin trash purge TRASH_ID --confirm "Purge permanently"
+bucketmux admin buckets delete docs --yes
+```
+
+Repeat the `versions` and `trash` listings until both are empty. Objects written
+without versioning are listed as version `null`; on a bucket with trash and no
+versioning, deleting that version moves the object to the trash. Add
+`--bypass-governance` to delete versions under GOVERNANCE retention. A legal hold
+must be released first, and COMPLIANCE retention must expire. A bucket declared in
+the configuration file is created again, empty, on restart.
+
+`objects versions --limit` counts versions and delete markers, so a key with many
+versions spans several pages; resume with `--key-marker` and
+`--version-id-marker`.
+`objects download` uses a short-lived presigned URL, so `server.public_base_url`,
+when set, must be reachable from the machine running the CLI.
 
 ---
 

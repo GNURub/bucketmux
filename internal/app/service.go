@@ -38,9 +38,21 @@ type Service struct {
 	MinMultipartPartBytes int64
 
 	keyLocks keyedMutex
-	// cleanupLock serialises the cleanup batches of this process.
+	// cleanupLock serialises the cleanup batches of each provider in this
+	// process. Providers never wait for each other.
 	cleanupLock keyedMutex
-	bucketMu    sync.Mutex
+	// cleanupStalled marks providers whose cleanups outlasted a write that could
+	// spill over to another provider. It is cleared when a batch of this process
+	// ends.
+	cleanupStalled sync.Map
+	// background tracks the cleanup runs started on behalf of requests. Close
+	// cancels closing and waits for them.
+	backgroundMu sync.Mutex
+	background   sync.WaitGroup
+	closed       bool
+	closing      context.Context
+	beginClose   context.CancelFunc
+	bucketMu     sync.Mutex
 	// blobIntentRenewEvery overrides how often running uploads renew their
 	// write intent.
 	blobIntentRenewEvery time.Duration
@@ -49,6 +61,11 @@ type Service struct {
 	// blobCleanupSettleFor overrides how long a woken cleanup worker gathers
 	// further cleanups.
 	blobCleanupSettleFor time.Duration
+	// reclaimWaitFor and reclaimFallbackWaitFor override how long a write waits
+	// for capacity held by pending cleanups, without and with another provider
+	// that can take it.
+	reclaimWaitFor         time.Duration
+	reclaimFallbackWaitFor time.Duration
 	// afterObjectChange, set only by tests, runs after an index change
 	// committed, to interleave work with multi-step operations.
 	afterObjectChange func(store.ObjectChange)
@@ -128,6 +145,9 @@ func NewService(ctx context.Context, cfg config.Config) (*Service, error) {
 		workerState:     newWorkerRuntimeState(),
 		cancelWorkers:   cancelWorkers,
 	}
+	// Not derived from ctx: cleanups claimed by requests still finish while the
+	// server shuts down.
+	svc.closing, svc.beginClose = context.WithCancel(context.Background())
 	if err := svc.Bootstrap(ctx, cfg); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -176,6 +196,13 @@ func (s *Service) Close() error {
 		s.cancelWorkers()
 	}
 	s.workerWG.Wait()
+	s.backgroundMu.Lock()
+	s.closed = true
+	if s.beginClose != nil {
+		s.beginClose()
+	}
+	s.backgroundMu.Unlock()
+	s.background.Wait()
 	return s.Store.Close()
 }
 
@@ -361,45 +388,78 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	var stored domain.StoredObject
 	var intent domain.BlobCleanup
 	var reservationID string
-	reclaimed := false
+	// reclaimed: the providers the router found short had their chance before
+	// spilling over; shortAwaited: they were waited for as nobody else was left.
+	reclaimed, shortAwaited := false, false
+	// passedOver are the refused attempts whose cleanups the write may not have
+	// waited for, as another provider could still take it.
+	var passedOver []placementAttempt
+	// One bound covers everything this write waits for pending cleanups.
+	waited := &reclaimBudget{}
 	for {
-		var short []string
-		primary, short, err = s.Router.ChooseWithShortfall(ctx, input, excluded)
-		if !reclaimed && len(short) > 0 {
+		chosen, short, err := s.Router.ChooseWithShortfall(ctx, input, excluded)
+		var next placementAttempt
+		switch {
+		case err == nil && !reclaimed && len(short) > 0:
 			reclaimed = true
-			if s.reclaimCapacity(ctx, short...) {
+			if err := s.reclaimCapacity(ctx, waited, reclaimBeforeSpillOver, short, s.routerChooses(ctx, input, excluded, short)); err != nil {
+				return domain.ObjectRecord{}, err
+			}
+			continue
+		case err == nil:
+			if next, err = s.planAttempt(chosen, input); err != nil {
+				return domain.ObjectRecord{}, err
+			}
+			mode := reclaimOrRefuse
+			// The intent is durable together with the reservation.
+			reserved, reserveErr := s.reserveCapacity(ctx, waited, func() reclaimMode {
+				mode = s.reclaimModeFor(ctx, input, chosen, excluded)
+				return mode
+			}, next.reservation, next.marginBytes(), next.monthlyLimitBytes(), &next.intent)
+			if reserveErr != nil {
+				return domain.ObjectRecord{}, fmt.Errorf("reserve provider capacity: %w", reserveErr)
+			}
+			if !reserved {
+				excluded[chosen.ID] = true
+				if mode != reclaimOrRefuse {
+					passedOver = append(passedOver, next)
+				}
 				continue
 			}
-		}
-		if err != nil {
+		case errors.Is(err, placement.ErrNoProviderAvailable) && (len(passedOver) > 0 || !shortAwaited && len(short) > 0):
+			// Before refusing the write, everything it passed over is waited for.
+			var alsoShort []string
+			if !shortAwaited {
+				alsoShort = short
+			}
+			if len(alsoShort) > 0 {
+				reclaimed, shortAwaited = true, true
+			}
+			won, reserveErr := s.reclaimPassedOver(ctx, waited, passedOver, alsoShort, s.routerChooses(ctx, input, excluded, alsoShort))
+			if reserveErr != nil {
+				return domain.ObjectRecord{}, fmt.Errorf("reserve provider capacity: %w", reserveErr)
+			}
+			if won < 0 {
+				if len(alsoShort) > 0 {
+					continue
+				}
+				return domain.ObjectRecord{}, err
+			}
+			// It stays excluded, so each attempt is reconsidered at most once.
+			next = passedOver[won]
+			passedOver = slices.Delete(passedOver, won, won+1)
+		default:
 			return domain.ObjectRecord{}, err
 		}
-		reservation := domain.ProviderReservation{ID: randomIdentifier("res-", 12), ProviderAccountID: primary.ID, Bytes: input.Size, ExpiresAt: time.Now().UTC().Add(time.Hour)}
-		margin := intSetting(primary.Settings, "quota_margin_bytes")
-		if minFree := intSetting(primary.Settings, "min_free_bytes"); minFree > margin {
-			margin = minFree
-		}
+		primary = next.account
 		if err := spool.rewind(); err != nil {
 			return domain.ObjectRecord{}, err
 		}
-		attempt, planned, err := s.planBlob(primary, input)
-		if err != nil {
-			return domain.ObjectRecord{}, err
-		}
-		// The intent is durable together with the reservation.
-		reserved, reserveErr := s.reserveCapacity(ctx, reservation, margin, intSetting(primary.Settings, "monthly_upload_quota_bytes"), &planned)
-		if reserveErr != nil {
-			return domain.ObjectRecord{}, fmt.Errorf("reserve provider capacity: %w", reserveErr)
-		}
-		if !reserved {
-			excluded[primary.ID] = true
-			continue
-		}
-		stored, intent, err = s.uploadBlob(ctx, primary, attempt, planned, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
+		stored, intent, err = s.uploadBlob(ctx, primary, next.input, next.intent, func(attempt domain.PutObjectInput) (domain.StoredObject, error) {
 			return s.putUploadSpoolOnProvider(ctx, primary, attempt, spool)
 		})
 		if err != nil {
-			s.releaseReservation(ctx, reservation.ID)
+			s.releaseReservation(ctx, next.reservation.ID)
 			s.recordProviderWriteFailure(ctx, primary, err)
 			if provider.FailoverEligible(err) {
 				excluded[primary.ID] = true
@@ -407,7 +467,7 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			}
 			return domain.ObjectRecord{}, err
 		}
-		reservationID = reservation.ID
+		reservationID = next.reservation.ID
 		break
 	}
 	// From here on, a failure reclaims the new blob and leaves the previously
@@ -795,7 +855,9 @@ func (s *Service) UpsertProviderFromAdmin(ctx context.Context, account domain.Pr
 // DeleteProvider removes a provider that nothing needs any more. Its due
 // cleanups run first, so that a provider that was just emptied can go.
 func (s *Service) DeleteProvider(ctx context.Context, id string) error {
-	if err := s.drainBlobCleanups(ctx, time.Now().UTC(), func(job domain.BlobCleanup) bool { return job.ProviderAccountID == id }); err != nil {
+	drain, cancel := context.WithTimeout(ctx, blobCleanupTimeout)
+	defer cancel()
+	if err := s.drainBlobCleanups(drain, time.Now().UTC(), id); err != nil {
 		// Failed cleanups stay pending, which the check below reports.
 		s.recordWorkerFailure(blobCleanupWorkerName, err)
 	}

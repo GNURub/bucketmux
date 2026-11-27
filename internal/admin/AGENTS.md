@@ -14,6 +14,10 @@
 | Hook forms/API | `handler.go` | `createHookFromForm`, `hooks`, `hookDeliveries`. |
 | Object browser/API | `handler.go` | `listAdminObjects`, `presignObjectURL`, `deleteAdminObject`. |
 | Migration API | `handler.go:migrations` | Creates copy/move migration jobs. |
+| Versions, lock, multipart, lifecycle, audit and trash listing | `protection.go` | Also `queryLimit` and `writeProtectionError`. |
+| Notifications, object tags, upload attributes | `attributes.go` | Calls the same `app.Service` paths as the S3 API. |
+| Declarative apply and plan | `automation.go`, `plan.go` | Plan decodes like apply and writes nothing. |
+| Audit helpers | `audit.go` | `audit`, hook and WASM plugin upserts. |
 | Template | `handler.go:indexTemplate` | Embedded UI, JS, dialog IDs, labels. |
 
 ## ROUTES
@@ -41,11 +45,22 @@
 | `GET` | `/admin/api/objects/presign` | Public GET presign. |
 | `DELETE` | `/admin/api/objects` | Delete object with confirmation. |
 | `GET,POST` | `/admin/api/migrations` | List/create migration jobs. |
+| `GET,PUT` | `/admin/api/buckets/{name}/lifecycle` | Rules; optional `expected_rules` compare-and-swap. |
+| `GET,PUT,DELETE` | `/admin/api/buckets/{name}/notifications` | Event notifications. |
+| `GET,PUT,DELETE` | `/admin/api/object-tags` | Object or version tags. |
+| `GET,DELETE` | `/admin/api/object-versions` | Paged by entry (`key_marker`, `version_id_marker`); delete needs `confirm`. |
+| `GET,PUT` | `/admin/api/object-retention`, `/admin/api/object-legal-hold` | Object Lock; governance bypass needs `confirm`. |
+| `GET,DELETE` | `/admin/api/multipart-uploads` | List or abort; abort needs `confirm`. |
+| `GET` | `/admin/api/audit-events` | Audit log. |
+| `POST` | `/admin/api/declarative/apply`, `/admin/api/declarative/plan` | Apply, or report what applying would lose. |
 
 ## CONVENTIONS
 
 - Admin only mounts when `svc.Config.Admin.Enabled` is true in `internal/httpserver/http.go`.
-- Basic Auth is mandatory for every admin route.
+- Basic Auth or an OIDC session is mandatory for every admin route. `authenticate` records the verified identity, which `app.AuditActorFromRequest` returns.
+- Record audit events through `h.audit`. Never put secrets, URLs, headers, configuration or tag values in them.
+- Every listing reads `limit` with `queryLimit`: out of range is `400`.
+- A new route also goes in the `openapi` map.
 - Some form handlers return JSON only when `Accept` contains `application/json`; otherwise they redirect/render HTML flows.
 - Object delete confirmation phrase is exactly `Delete permanently`.
 - Move migration confirmation phrase is exactly `Migrate permanently` from `internal/app`.

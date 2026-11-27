@@ -47,15 +47,13 @@ func blobIntentInsert(job domain.BlobCleanup) (string, []any) {
 		[]any{job.ID, domain.BlobCleanupIntent, job.ProviderAccountID, job.Bucket, job.Key, job.RemoteBucket, job.RemoteKey, job.ChecksumSHA256, job.Size, formatOptionalTime(job.NextAttemptAt), now, now}
 }
 
-// HasReclaimableBlobCleanups reports whether cleanups that have not failed will
-// still release bytes of a provider, including ones that are running.
-func (s *Store) HasReclaimableBlobCleanups(ctx context.Context, providerID string) (bool, error) {
-	var found int
-	err := s.queryRow(ctx, `SELECT 1 FROM blob_cleanups WHERE provider_account_id = ? AND status = ? AND size > 0 AND last_error = '' LIMIT 1`, providerID, domain.BlobCleanupPending).Scan(&found)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
+// ReclaimableBlobBytes returns the bytes that cleanups which have not failed
+// will still release from a provider, including cleanups that are running here
+// or on another instance.
+func (s *Store) ReclaimableBlobBytes(ctx context.Context, providerID string) (int64, error) {
+	var total int64
+	err := s.queryRow(ctx, `SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM blob_cleanups WHERE provider_account_id = ? AND status = ? AND size > 0 AND last_error = ''`, providerID, domain.BlobCleanupPending).Scan(&total)
+	return total, err
 }
 
 // SetBlobIntentLocation stores where the provider actually put the blob.
@@ -125,9 +123,28 @@ ON CONFLICT(id) DO UPDATE SET status = excluded.status, revision = blob_cleanups
 	return nil
 }
 
-// ListDueBlobCleanups returns pending cleanups and expired intents.
-func (s *Store) ListDueBlobCleanups(ctx context.Context, now time.Time, limit int) ([]domain.BlobCleanup, error) {
-	rows, err := s.query(ctx, `SELECT `+blobCleanupColumns+` FROM blob_cleanups WHERE next_attempt_at <= ? ORDER BY next_attempt_at ASC, id ASC LIMIT ?`, now.UTC().Format(time.RFC3339Nano), limit)
+// ListDueBlobCleanupProviders returns the providers that have due cleanups.
+func (s *Store) ListDueBlobCleanupProviders(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.query(ctx, `SELECT DISTINCT provider_account_id FROM blob_cleanups WHERE next_attempt_at <= ?`, now.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ListDueBlobCleanups returns pending cleanups and expired intents of one
+// provider.
+func (s *Store) ListDueBlobCleanups(ctx context.Context, providerID string, now time.Time, limit int) ([]domain.BlobCleanup, error) {
+	rows, err := s.query(ctx, `SELECT `+blobCleanupColumns+` FROM blob_cleanups WHERE provider_account_id = ? AND next_attempt_at <= ? ORDER BY next_attempt_at ASC, id ASC LIMIT ?`, providerID, now.UTC().Format(time.RFC3339Nano), limit)
 	if err != nil {
 		return nil, err
 	}

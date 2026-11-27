@@ -52,6 +52,12 @@ func TestOIDCLoginUsesDiscoveryStateNonceAndPKCE(t *testing.T) {
 	}
 }
 
+// authorized reports whether a request carries a session that may administer.
+func (a *oidcAuth) authorized(r *http.Request) bool {
+	_, ok := a.actor(r)
+	return ok
+}
+
 func TestOIDCEncryptedSessionAndGroupAuthorization(t *testing.T) {
 	secrets, _ := secretcrypto.NewSecretBox("oidc-session-master")
 	auth := newOIDCAuth(config.OIDCConfig{Enabled: true, AllowedGroups: []string{"storage-admins"}, SessionHours: 8}, secrets)

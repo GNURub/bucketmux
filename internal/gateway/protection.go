@@ -21,7 +21,7 @@ type versioningConfiguration struct {
 func (h *Handler) getBucketVersioning(w http.ResponseWriter, r *http.Request, bucketName string) {
 	bucket, err := h.svc.Store.GetBucket(r.Context(), bucketName)
 	if err != nil {
-		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	status := "Suspended"
@@ -33,9 +33,8 @@ func (h *Handler) getBucketVersioning(w http.ResponseWriter, r *http.Request, bu
 }
 
 func (h *Handler) putBucketVersioning(w http.ResponseWriter, r *http.Request, bucketName string) {
-	bucket, err := h.svc.Store.GetBucket(r.Context(), bucketName)
-	if err != nil {
-		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+	if _, err := h.svc.Store.GetBucket(r.Context(), bucketName); err != nil {
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	var request versioningConfiguration
@@ -47,8 +46,9 @@ func (h *Handler) putBucketVersioning(w http.ResponseWriter, r *http.Request, bu
 		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "Status must be Enabled or Suspended")
 		return
 	}
-	bucket.VersioningEnabled = request.Status == "Enabled"
-	if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
+	if err := h.svc.ModifyBucket(r.Context(), bucketName, func(bucket *domain.Bucket) {
+		bucket.VersioningEnabled = request.Status == "Enabled"
+	}); err != nil {
 		writeBucketSaveError(w, err)
 		return
 	}
@@ -89,7 +89,7 @@ func (r defaultRetention) periodDays() (int, bool) {
 func (h *Handler) getBucketObjectLock(w http.ResponseWriter, r *http.Request, bucketName string) {
 	bucket, err := h.svc.Store.GetBucket(r.Context(), bucketName)
 	if err != nil {
-		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	response := objectLockConfiguration{Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/"}
@@ -104,9 +104,8 @@ func (h *Handler) getBucketObjectLock(w http.ResponseWriter, r *http.Request, bu
 }
 
 func (h *Handler) putBucketObjectLock(w http.ResponseWriter, r *http.Request, bucketName string) {
-	bucket, err := h.svc.Store.GetBucket(r.Context(), bucketName)
-	if err != nil {
-		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+	if _, err := h.svc.Store.GetBucket(r.Context(), bucketName); err != nil {
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	var request objectLockConfiguration
@@ -118,8 +117,7 @@ func (h *Handler) putBucketObjectLock(w http.ResponseWriter, r *http.Request, bu
 		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "ObjectLockEnabled must be Enabled")
 		return
 	}
-	bucket.ObjectLockEnabled = true
-	bucket.VersioningEnabled = true
+	retentionMode, retentionDays := "", 0
 	if request.Rule != nil {
 		mode := strings.ToUpper(request.Rule.DefaultRetention.Mode)
 		if mode != "GOVERNANCE" && mode != "COMPLIANCE" {
@@ -131,10 +129,14 @@ func (h *Handler) putBucketObjectLock(w http.ResponseWriter, r *http.Request, bu
 			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "set either retention Days (1-36500) or Years (1-100)")
 			return
 		}
-		bucket.DefaultRetentionMode = mode
-		bucket.DefaultRetentionDays = days
+		retentionMode, retentionDays = mode, days
 	}
-	if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
+	if err := h.svc.ModifyBucket(r.Context(), bucketName, func(bucket *domain.Bucket) {
+		bucket.ObjectLockEnabled, bucket.VersioningEnabled = true, true
+		if request.Rule != nil {
+			bucket.DefaultRetentionMode, bucket.DefaultRetentionDays = retentionMode, retentionDays
+		}
+	}); err != nil {
 		writeBucketSaveError(w, err)
 		return
 	}
@@ -144,6 +146,10 @@ func (h *Handler) putBucketObjectLock(w http.ResponseWriter, r *http.Request, bu
 func writeBucketSaveError(w http.ResponseWriter, err error) {
 	if errors.Is(err, store.ErrNoSuchBucket) {
 		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		return
+	}
+	if errors.Is(err, store.ErrBucketChanged) {
+		writeS3Error(w, http.StatusConflict, "OperationAborted", "the bucket kept changing; retry the request")
 		return
 	}
 	if errors.Is(err, app.ErrInvalidBucketState) {

@@ -138,7 +138,7 @@ func (h *Handler) listBuckets(w http.ResponseWriter, r *http.Request, principal 
 
 func (h *Handler) getBucketLocation(w http.ResponseWriter, r *http.Request, bucket string) {
 	if _, err := h.svc.Store.GetBucket(r.Context(), bucket); err != nil {
-		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml")

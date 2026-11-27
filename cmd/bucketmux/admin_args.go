@@ -18,6 +18,9 @@ func newAdminFlags(name string) *flag.FlagSet {
 // parseAdminFlags parses flags and rejects positional leftovers.
 func parseAdminFlags(flags *flag.FlagSet, args []string) error {
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return flag.ErrHelp
+		}
 		return fmt.Errorf("%s: %w", flags.Name(), safeFlagError(flags, err))
 	}
 	return noArguments(flags.Args())
@@ -44,6 +47,8 @@ func safeFlagError(flags *flag.FlagSet, err error) error {
 			safe = fmt.Errorf("invalid value for flag %s: use true or false", name)
 		case strings.HasPrefix(message, "invalid value ") && (strings.HasSuffix(message, " for flag "+name+": parse error") || strings.HasSuffix(message, " for flag "+name+": value out of range")):
 			safe = fmt.Errorf("invalid value for flag %s", name)
+		case strings.HasPrefix(message, "invalid value ") && strings.HasSuffix(message, " for flag "+name+": "+errEmptyPattern.Error()):
+			safe = fmt.Errorf("invalid value for flag %s: %w", name, errEmptyPattern)
 		case strings.HasPrefix(message, "invalid value ") && strings.HasSuffix(message, " for flag "+name+": "+errKeyValue.Error()):
 			safe = fmt.Errorf("invalid value for flag %s: %w", name, errKeyValue)
 		}
@@ -53,8 +58,17 @@ func safeFlagError(flags *flag.FlagSet, err error) error {
 
 var errKeyValue = errors.New("expected key=value")
 
+// errHelp asks for the usage text.
+var errHelp = flag.ErrHelp
+
+// asksHelp reports help asked for where a command name or first argument goes.
+func asksHelp(args []string) bool { return len(args) > 0 && isHelp(args[0]) }
+
 // takeID splits the leading positional identifier from the remaining flags.
 func takeID(args []string, what string) (string, []string, error) {
+	if len(args) > 0 && isHelp(args[0]) {
+		return "", nil, flag.ErrHelp
+	}
 	if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") || strings.Contains(args[0], "/") {
 		return "", nil, fmt.Errorf("a %s is required as the first argument (without '/')", what)
 	}

@@ -637,6 +637,7 @@ CREATE TABLE IF NOT EXISTS blob_tombstones (
   PRIMARY KEY (remote_bucket, remote_key)
 );
 CREATE INDEX IF NOT EXISTS idx_blob_cleanups_due ON blob_cleanups(next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_blob_cleanups_provider_due ON blob_cleanups(provider_account_id, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_blob_cleanups_remote_key ON blob_cleanups(remote_key);
 CREATE INDEX IF NOT EXISTS idx_objects_remote_key ON objects(remote_key);
 CREATE INDEX IF NOT EXISTS idx_object_versions_remote_key ON object_versions(remote_key);

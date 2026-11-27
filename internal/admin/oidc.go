@@ -143,12 +143,20 @@ func (a *oidcAuth) callback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin", http.StatusSeeOther)
 }
 
-func (a *oidcAuth) authorized(r *http.Request) bool {
+// actor returns the audit name of a request with a valid session.
+func (a *oidcAuth) actor(r *http.Request) (string, bool) {
 	if !a.enabled() {
-		return false
+		return "", false
 	}
 	var session oidcSession
-	return a.readEncryptedCookie(r, oidcSessionCookie, &session) == nil && session.Subject != "" && session.Expires.After(time.Now().UTC()) && a.identityAllowed(session.Groups)
+	if a.readEncryptedCookie(r, oidcSessionCookie, &session) != nil || session.Subject == "" || !session.Expires.After(time.Now().UTC()) || !a.identityAllowed(session.Groups) {
+		return "", false
+	}
+	// The subject is stable; the email only helps reading.
+	if session.Email == "" {
+		return "oidc:" + session.Subject, true
+	}
+	return "oidc:" + session.Email + " (" + session.Subject + ")", true
 }
 
 func (a *oidcAuth) logout(w http.ResponseWriter, r *http.Request) {

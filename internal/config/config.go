@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -304,10 +305,22 @@ func (c Config) Validate() error {
 		if bucket.DefaultRetentionMode != nil && *bucket.DefaultRetentionMode != "" && !strings.EqualFold(*bucket.DefaultRetentionMode, "governance") && !strings.EqualFold(*bucket.DefaultRetentionMode, "compliance") {
 			return fmt.Errorf("bucket %q default_retention_mode must be governance or compliance", bucket.Name)
 		}
-		for _, rule := range bucket.LifecycleRules {
-			if rule.ID == "" || rule.ExpireAfterDays < 0 || rule.PurgeTrashAfterDays < 0 {
-				return fmt.Errorf("bucket %q lifecycle rules require an id and non-negative day values", bucket.Name)
-			}
+		// Longer periods overflow time.Duration, and an expiry cutoff would
+		// then lie in the future.
+		if days := bucket.TrashRetentionDays; days != nil && *days > domain.MaxRetentionDays {
+			return fmt.Errorf("bucket %q trash_retention_days must be at most %d", bucket.Name, domain.MaxRetentionDays)
+		}
+		rules := make([]domain.LifecycleRule, len(bucket.LifecycleRules))
+		for i, rule := range bucket.LifecycleRules {
+			rules[i] = domain.LifecycleRule{ID: rule.ID, Prefix: rule.Prefix, ExpireAfterDays: rule.ExpireAfterDays, PurgeTrashAfterDays: rule.PurgeTrashAfterDays, Enabled: rule.Enabled}
+		}
+		if err := domain.CheckLifecycleRuleBounds(rules); err != nil {
+			return fmt.Errorf("bucket %q: %w", bucket.Name, err)
+		}
+		// Rules that older releases accepted are stored already, so they only
+		// warn instead of stopping the service.
+		if err := domain.ValidateLifecycleRules(rules, nil); err != nil {
+			log.Printf("config: bucket %q: %v; the management APIs refuse such new rules", bucket.Name, err)
 		}
 	}
 	return nil

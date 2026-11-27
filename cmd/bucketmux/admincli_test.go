@@ -20,8 +20,8 @@ func TestAdminCLIGetAndDeclarativeApply(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet && r.URL.Path == "/admin/api/buckets" {
-			_, _ = w.Write([]byte(`[]`))
+		if r.URL.Path == "/admin/api/declarative/plan" {
+			_, _ = w.Write([]byte(`{"losses":[]}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -53,9 +53,9 @@ func TestAdminCLIGetAndDeclarativeApply(t *testing.T) {
 	}
 	output.Reset()
 	run("apply", path)
-	// Apply first reads the buckets, to refuse disabling their protection.
-	if request := <-requests; request.Method != http.MethodGet || request.URL.Path != "/admin/api/buckets" {
-		t.Fatalf("lookup request=%s %s", request.Method, request.URL.Path)
+	// Apply first asks what it would lose.
+	if request := <-requests; request.Method != http.MethodPost || request.URL.Path != "/admin/api/declarative/plan" {
+		t.Fatalf("plan request=%s %s", request.Method, request.URL.Path)
 	}
 	if request := <-requests; request.Method != http.MethodPost || request.URL.Path != "/admin/api/declarative/apply" || request.Header.Get("Content-Type") != "application/json" {
 		t.Fatalf("apply request=%s %s headers=%v", request.Method, request.URL.Path, request.Header)

@@ -35,6 +35,9 @@ func (c *adminCLI) uploadObject(ctx context.Context, args []string) error {
 	key := flags.String("key", "", "")
 	path := flags.String("file", "", "")
 	contentType := flags.String("content-type", "", "")
+	var metadata, tags pairs
+	flags.Var(&metadata, "metadata", "")
+	flags.Var(&tags, "tag", "")
 	timeout := transferTimeoutFlag(flags)
 	if err := parseAdminFlags(flags, args); err != nil {
 		return err
@@ -72,7 +75,8 @@ func (c *adminCLI) uploadObject(ctx context.Context, args []string) error {
 	// while the request still carries an exact Content-Length.
 	var envelope bytes.Buffer
 	writer := multipart.NewWriter(&envelope)
-	for _, field := range [][2]string{{"bucket", *bucket}, {"key", *key}} {
+	fields := append([][2]string{{"bucket", *bucket}, {"key", *key}}, metadata.fields("metadata")...)
+	for _, field := range append(fields, tags.fields("tag")...) {
 		if err := writer.WriteField(field[0], field[1]); err != nil {
 			return err
 		}

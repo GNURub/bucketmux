@@ -49,7 +49,7 @@ func (c *adminCLI) quotas(ctx context.Context, args []string) error {
 }
 
 func (c *adminCLI) status(ctx context.Context, args []string) error {
-	if err := noArguments(args); err != nil {
+	if err := endOfCommand(args); err != nil {
 		return err
 	}
 	var health, quotas json.RawMessage

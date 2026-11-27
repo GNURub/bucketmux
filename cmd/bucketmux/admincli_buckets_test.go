@@ -44,7 +44,7 @@ func TestBucketsCreate(t *testing.T) {
 
 func TestBucketsEditPreservesUnchangedFields(t *testing.T) {
 	fake := newFakeAdmin(t, bucketRoutes())
-	requireOK(t, runCLI(t, "", "buckets", "edit", "images", "--versioning", "--replicate-to", ""))
+	requireOK(t, runCLI(t, "", "buckets", "edit", "images", "--versioning", "--replicate-to", "", "--yes"))
 	body := decodeBody(t, fake.mutations()[0])
 	if body["versioning_enabled"] != true || body["trash_enabled"] != true || body["trash_retention_days"] != float64(7) {
 		t.Fatalf("body=%v", body)

@@ -28,7 +28,7 @@
 - Long-running work must heartbeat its claimed row so another instance cannot recover it while provider I/O is still active.
 - Hook delivery is at-least-once. Receivers can deduplicate with `X-BucketMux-Delivery-ID`; never launch hook goroutines outside the tracked worker lifecycle.
 - `PutObject` chooses a primary provider through `Router.Choose`, writes to the provider first, then indexes in `Store`.
-- Every physical write goes through `writeBlob`, which generates a unique key (`provider.NewBlobKey`) and records a write intent that the index commit must consume.
+- Every physical write has a generated key (`planBlob`, `provider.NewBlobKey`) and a durable write intent before any byte is uploaded, which the index commit must consume. Replication, migration and repair use `writeBlob`; `PutObject` records the intent together with its capacity reservation (`reserveCapacity`) and then calls `uploadBlob`.
 - Delete providers through `Service.DeleteProvider`, which runs their due cleanups first.
 - Index changes go through `Store.ApplyObjectChange`, `RelocateObject` or `CommitObjectReplica`: compare-and-swap on the object generation, with blob releases enqueued in the same transaction. A content change gets a new generation; relocating content (move, repair) keeps it.
 - Background jobs update only the columns they own, conditional on the generation they read (`SetObjectReplicaStatus`, `UpdateObjectReplicaState`, `PutCurrentObjectAttributes`).
@@ -38,7 +38,12 @@
 - `PutObject` has two write transactions: `ReserveProviderCapacityForBlob` (reservation plus intent) and `ApplyObjectChange` with `IntentID` and `Reservation` (index plus quota). `hotpath_test.go` enforces the budget of PUT and DELETE.
 - `applyObjectChange` does not delete blobs: it wakes the cleanup worker. Tests that expect physical removal, or that assert a blob survived, call `RunDueBlobCleanups` first; it also waits for the running batch.
 - Call `discardBlob` only when the commit did not report success; it reschedules the cleanup of a lost intent.
-- Reserve through `reserveCapacity`, which runs pending cleanups before accepting a refusal.
+- Cleanup batches are serialised per provider (`cleanupLock`, keyed by provider ID). Nothing may wait for another provider's batch; the worker runs each provider's batches in their own goroutine.
+- Reserve through `reserveCapacity`, which reclaims pending cleanups before accepting a refusal. `reclaimCapacity` has one bounded wait per write (5 s; 1 s before spilling over to a lower priority; none when an equal priority can take it), honours cancellation, and also waits for cleanups claimed elsewhere. Attempts refused without a full wait are reconsidered (`reclaimPassedOver`) within the same budget before the write returns no provider. It never cancels a claimed delete. A dead instance keeps its claim for `blobCleanupLease`, so writes needing those bytes are refused until then.
+- Bucket settings are written conditionally: `SaveBucket` with a read `UpdatedAt` fails with `store.ErrBucketChanged`, read-modify-write callers use `ModifyBucket`, and lifecycle rules have a column-only compare-and-swap. `Bootstrap` is still an unconditional upsert.
+- Validate new lifecycle rules with `domain.ValidateLifecycleRules`; stored legacy rules stay accepted.
+- Object tags and bucket notifications go through `UpdateObjectTags` and `SetBucketNotifications`, which hold the validation shared by the S3 and admin APIs.
+- `replace_plan.go` describes what replacing a provider, hook or plugin would lose. A new replaceable field must be compared there, and no secret value may appear in a description.
 - `CompleteMultipartUpload` verifies `CompletionChecks` and part digests while assembling; the failure replaces `io.EOF`, so nothing is committed.
 - Compare client conditions (`If-Match`, copy conditions) with `ClientETag()`, and send it in hooks and notifications. Integrity checks use `ChecksumSHA256`.
 - Reads served by a provider or replica go through `asIndexed`, so every read path reports the indexed ETag, headers, size and dates.

@@ -197,8 +197,8 @@ func TestPostgresUploadTransactionsAndCleanupBatches(t *testing.T) {
 	if got := account(); got.UsedBytes != 30 || got.ReservedBytes != 0 {
 		t.Fatalf("used=%d reserved=%d", got.UsedBytes, got.ReservedBytes)
 	}
-	if found, err := s.HasReclaimableBlobCleanups(ctx, providerID); err != nil || !found {
-		t.Fatalf("HasReclaimableBlobCleanups() = %v, %v", found, err)
+	if size, err := s.ReclaimableBlobBytes(ctx, providerID); err != nil || size <= 0 {
+		t.Fatalf("ReclaimableBlobBytes() = %v, %v", size, err)
 	}
 	var jobs []domain.BlobCleanup
 	for _, id := range ids {
@@ -225,7 +225,7 @@ func TestPostgresUploadTransactionsAndCleanupBatches(t *testing.T) {
 	if got := account(); got.UsedBytes != 10 {
 		t.Fatalf("used=%d, want the kept blob only", got.UsedBytes)
 	}
-	if found, err := s.HasReclaimableBlobCleanups(ctx, providerID); err != nil || found {
-		t.Fatalf("HasReclaimableBlobCleanups() after completion = %v, %v", found, err)
+	if size, err := s.ReclaimableBlobBytes(ctx, providerID); err != nil || size != 0 {
+		t.Fatalf("ReclaimableBlobBytes() after completion = %v, %v", size, err)
 	}
 }

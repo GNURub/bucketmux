@@ -21,7 +21,19 @@ func (s *Service) RecordAuditEvent(ctx context.Context, event domain.AuditEvent)
 	_ = s.Store.CreateAuditEvent(ctx, event)
 }
 
+type auditActorKey struct{}
+
+// WithAuditActor records the identity that was authenticated for a request.
+func WithAuditActor(ctx context.Context, actor string) context.Context {
+	return context.WithValue(ctx, auditActorKey{}, actor)
+}
+
+// AuditActorFromRequest names who made a request: the authenticated identity
+// when one was recorded.
 func AuditActorFromRequest(r *http.Request) string {
+	if actor, ok := r.Context().Value(auditActorKey{}).(string); ok && actor != "" {
+		return actor
+	}
 	if user, _, ok := r.BasicAuth(); ok && user != "" {
 		return user
 	}

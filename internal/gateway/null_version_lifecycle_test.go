@@ -104,24 +104,17 @@ func TestSuspendedDeleteReplacesTheStoredNullVersion(t *testing.T) {
 		if _, err := handler.svc.Store.CreateBucket(t.Context(), domain.Bucket{Name: "bin", TrashEnabled: true, TrashRetentionDays: 1, VersioningEnabled: true}); err != nil {
 			t.Fatal(err)
 		}
-		bucket, err := handler.svc.Store.GetBucket(t.Context(), "bin")
-		if err != nil {
-			t.Fatal(err)
+		setVersioning := func(enabled bool) {
+			t.Helper()
+			if err := handler.svc.ModifyBucket(t.Context(), "bin", func(bucket *domain.Bucket) { bucket.VersioningEnabled = enabled }); err != nil {
+				t.Fatal(err)
+			}
 		}
-		bucket.VersioningEnabled = false
-		if err := handler.svc.SaveBucket(t.Context(), bucket); err != nil {
-			t.Fatal(err)
-		}
+		setVersioning(false)
 		mustPut(t, handler, "/bin/k", "first")
-		bucket.VersioningEnabled = true
-		if err := handler.svc.SaveBucket(t.Context(), bucket); err != nil {
-			t.Fatal(err)
-		}
+		setVersioning(true)
 		mustPut(t, handler, "/bin/k", "second")
-		bucket.VersioningEnabled = false
-		if err := handler.svc.SaveBucket(t.Context(), bucket); err != nil {
-			t.Fatal(err)
-		}
+		setVersioning(false)
 		expectStatus(t, serve(handler, http.MethodDelete, "/bin/k", ""), http.StatusNoContent)
 		if entries, err := handler.svc.Store.ListTrashObjects(t.Context(), 10); err != nil || len(entries) != 2 {
 			t.Fatalf("trash=%d err=%v, want the current object and the null version", len(entries), err)

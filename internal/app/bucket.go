@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/gnurub/bucketmux/internal/domain"
 	"github.com/gnurub/bucketmux/internal/store"
@@ -19,23 +20,121 @@ var ErrNoSuchBucket = errors.New("bucket does not exist")
 // SaveBucket persists bucket settings requested through any management API.
 // Object lock requires versioning and, once enabled, cannot be disabled.
 //
-// Settings that carry a creation time were read from the store, so saving them
-// only updates: a bucket deleted meanwhile is never recreated. Others create the
-// bucket when it does not exist.
+// Settings that carry a creation or update time were read from the store, so
+// saving them only updates: a bucket deleted meanwhile is never recreated.
+// Others create the bucket when it does not exist. With an update time, the save
+// also fails with store.ErrBucketChanged when the bucket changed since then.
 func (s *Service) SaveBucket(ctx context.Context, bucket domain.Bucket) error {
+	s.bucketMu.Lock()
+	defer s.bucketMu.Unlock()
+	return s.saveBucketLocked(ctx, bucket)
+}
+
+// ModifyBucket applies a change to the current settings of an existing bucket. A
+// concurrent change, also from another instance, makes it apply again on top of
+// it instead of reverting it.
+func (s *Service) ModifyBucket(ctx context.Context, name string, apply func(*domain.Bucket)) error {
+	for attempt := 1; ; attempt++ {
+		bucket, err := s.Store.GetBucket(ctx, name)
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("%w: %s", store.ErrNoSuchBucket, name)
+		}
+		if err != nil {
+			return err
+		}
+		apply(&bucket)
+		if err := s.SaveBucket(ctx, bucket); !errors.Is(err, store.ErrBucketChanged) || attempt >= maxCommitAttempts {
+			return err
+		}
+	}
+}
+
+// SetBucketLifecycleRules replaces the lifecycle rules of an existing bucket and
+// writes nothing else. No rules removes them all.
+func (s *Service) SetBucketLifecycleRules(ctx context.Context, name string, rules []domain.LifecycleRule) (domain.Bucket, error) {
+	return s.writeLifecycleRules(ctx, name, nil, rules)
+}
+
+// ReplaceBucketLifecycleRules is SetBucketLifecycleRules for a caller that
+// derived rules from expected: it fails with store.ErrBucketChanged when the
+// bucket no longer has those.
+func (s *Service) ReplaceBucketLifecycleRules(ctx context.Context, name string, expected, rules []domain.LifecycleRule) (domain.Bucket, error) {
+	return s.writeLifecycleRules(ctx, name, &expected, rules)
+}
+
+func (s *Service) writeLifecycleRules(ctx context.Context, name string, expected *[]domain.LifecycleRule, rules []domain.LifecycleRule) (domain.Bucket, error) {
+	s.bucketMu.Lock()
+	defer s.bucketMu.Unlock()
+	for attempt := 1; ; attempt++ {
+		current, stored, err := s.Store.BucketLifecycleRules(ctx, name)
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.Bucket{}, fmt.Errorf("%w: %s", ErrNoSuchBucket, name)
+		}
+		if err != nil {
+			return domain.Bucket{}, err
+		}
+		if expected != nil && !slices.Equal(current, *expected) {
+			return domain.Bucket{}, fmt.Errorf("%w: lifecycle rules of %q", store.ErrBucketChanged, name)
+		}
+		if err := validateLifecycleRules(rules, current); err != nil {
+			return domain.Bucket{}, err
+		}
+		written, err := s.Store.UpdateBucketLifecycleRules(ctx, name, rules, stored)
+		if err != nil {
+			return domain.Bucket{}, err
+		}
+		if written {
+			return s.Store.GetBucket(ctx, name)
+		}
+		if attempt >= maxCommitAttempts {
+			return domain.Bucket{}, fmt.Errorf("%w: lifecycle rules of %q", store.ErrBucketChanged, name)
+		}
+	}
+}
+
+// validateLifecycleRules applies the shared rules of domain to rules about to
+// replace stored.
+func validateLifecycleRules(rules, stored []domain.LifecycleRule) error {
+	if err := domain.ValidateLifecycleRules(rules, stored); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidBucketState, err)
+	}
+	return nil
+}
+
+// validatePeriods bounds the periods that are turned into a time.Duration. A
+// longer one overflows it, and an expiry cutoff would then lie in the future.
+func validatePeriods(bucket domain.Bucket) error {
+	periods := []int{bucket.TrashRetentionDays}
+	for _, rule := range bucket.LifecycleRules {
+		periods = append(periods, rule.ExpireAfterDays, rule.PurgeTrashAfterDays)
+	}
+	if slices.Max(periods) > domain.MaxRetentionDays {
+		return fmt.Errorf("%w: trash retention and lifecycle periods may be at most %d days", ErrInvalidBucketState, domain.MaxRetentionDays)
+	}
+	return nil
+}
+
+// saveBucketLocked is SaveBucket for callers that hold bucketMu.
+func (s *Service) saveBucketLocked(ctx context.Context, bucket domain.Bucket) error {
 	if err := validateBucket(bucket); err != nil {
 		return err
 	}
-	s.bucketMu.Lock()
-	defer s.bucketMu.Unlock()
 	for attempt := 1; ; attempt++ {
 		existing, err := s.Store.GetBucket(ctx, bucket.Name)
 		missing := errors.Is(err, store.ErrNotFound)
 		if err != nil && !missing {
 			return err
 		}
-		if missing && !bucket.CreatedAt.IsZero() {
+		// Only a record without timestamps may create a bucket; a read one must not resurrect it.
+		wasRead := !bucket.CreatedAt.IsZero() || !bucket.UpdatedAt.IsZero()
+		if missing && wasRead {
 			return fmt.Errorf("%w: %s", store.ErrNoSuchBucket, bucket.Name)
+		}
+		if !bucket.UpdatedAt.IsZero() && !bucket.UpdatedAt.Equal(existing.UpdatedAt) {
+			return fmt.Errorf("%w: %s", store.ErrBucketChanged, bucket.Name)
+		}
+		if err := validateLifecycleRules(bucket.LifecycleRules, existing.LifecycleRules); err != nil {
+			return err
 		}
 		if existing.ObjectLockEnabled && !bucket.ObjectLockEnabled {
 			return fmt.Errorf("%w: object lock cannot be disabled once enabled", ErrInvalidBucketState)
@@ -60,6 +159,9 @@ func (s *Service) CreateBucket(ctx context.Context, bucket domain.Bucket) (bool,
 	if err := validateBucket(bucket); err != nil {
 		return false, err
 	}
+	if err := validateLifecycleRules(bucket.LifecycleRules, nil); err != nil {
+		return false, err
+	}
 	return s.Store.CreateBucket(ctx, bucket)
 }
 
@@ -73,7 +175,7 @@ func validateBucket(bucket domain.Bucket) error {
 	if bucket.ObjectLockEnabled && !bucket.VersioningEnabled {
 		return fmt.Errorf("%w: object lock requires versioning to be enabled", ErrInvalidBucketState)
 	}
-	return nil
+	return validatePeriods(bucket)
 }
 
 // requireConsistentLockState refuses destructive operations on buckets that

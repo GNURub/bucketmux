@@ -15,7 +15,7 @@ const maxCreateBucketBodyBytes = 64 << 10
 
 func (h *Handler) headBucket(w http.ResponseWriter, r *http.Request, bucket string) {
 	if _, err := h.svc.Store.GetBucket(r.Context(), bucket); err != nil {
-		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "bucket not found")
+		h.writeBucketLookupError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

@@ -28,9 +28,10 @@ func (r *PlacementRouter) Choose(ctx context.Context, input domain.PutObjectInpu
 	return chosen, err
 }
 
-// ChooseWithShortfall also returns the providers that would rank at least as
-// high as the choice and were passed over for lack of free capacity. Releasing
-// bytes on one of them may change the choice.
+// ChooseWithShortfall also returns the providers that were passed over only for
+// lack of free capacity and that releasing bytes on may make preferable: those
+// of a higher priority than the choice, or all of them when there is none. A
+// provider of the same priority as the choice is as good, so it is not listed.
 func (r *PlacementRouter) ChooseWithShortfall(ctx context.Context, input domain.PutObjectInput, exclude map[string]bool) (domain.ProviderAccount, []string, error) {
 	providers, err := r.store.ListProviders(ctx, true)
 	if err != nil {
@@ -44,11 +45,12 @@ func (r *PlacementRouter) ChooseWithShortfall(ctx context.Context, input domain.
 		if providerUnavailable(p, time.Now().UTC()) {
 			continue
 		}
-		if lacksCapacity(p, input) {
-			short = append(short, p)
+		// A provider that policy rules out stays so however much it releases.
+		if violatesProviderPolicy(p, input) {
 			continue
 		}
-		if violatesProviderPolicy(p, input) {
+		if lacksCapacity(p, input) {
+			short = append(short, p)
 			continue
 		}
 		candidates = append(candidates, p)
@@ -86,7 +88,7 @@ func lacksCapacity(p domain.ProviderAccount, input domain.PutObjectInput) bool {
 func shortfall(short []domain.ProviderAccount, chosen *domain.ProviderAccount) []string {
 	var ids []string
 	for _, p := range short {
-		if chosen == nil || p.Priority <= chosen.Priority {
+		if chosen == nil || p.Priority < chosen.Priority {
 			ids = append(ids, p.ID)
 		}
 	}
