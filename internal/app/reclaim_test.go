@@ -126,13 +126,78 @@ func TestAReclaimIsNotStalledByAnotherProvidersBatch(t *testing.T) {
 	putString(t, svc, "images", "second", "bbbbbbbb")
 	deleteKey(t, svc, "first")
 	startCleanupWorker(t, svc)
-	svc.reclaimWaitFor, svc.reclaimFallbackWaitFor = 30*time.Second, 30*time.Second
+	// Only the wait for a write nobody else can take is stretched. The worker may
+	// release the bytes of healthy before the write is placed; the write then
+	// rightly gives the preferred provider its short chance before spilling over,
+	// which must keep its own short bound.
+	svc.reclaimWaitFor = 30 * time.Second
 	waitStarted(t, adapter)
 	deleteKey(t, svc, "second")
-	// Needs the bytes that the pending cleanup of the healthy provider holds.
+	// Needs the bytes that the cleanup of the healthy provider releases.
 	got := timedPut(t.Context(), svc, "third", "cccccccc")
 	if got.err != nil || got.object.ProviderAccountID != "healthy" || got.elapsed > 3*time.Second {
 		t.Fatalf("PutObject() = %s, %v after %s", got.object.ProviderAccountID, got.err, got.elapsed)
+	}
+}
+
+// A release is only visible as a change of the pending bytes when it happens
+// between two reads of them. These interleavings hide it from that comparison
+// while the hung provider keeps its bytes pending.
+func TestAReclaimSeesBytesReleasedOutsideItsComparison(t *testing.T) {
+	releaseHealthy := func(t *testing.T, svc *Service) {
+		if err := svc.drainBlobCleanups(t.Context(), time.Now().UTC(), "healthy"); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		// whileWaiting runs act once the baseline was taken and checked, and
+		// otherwise before it is read.
+		whileWaiting bool
+		act          func(*testing.T, *Service)
+	}{
+		{name: "released before the baseline", act: releaseHealthy},
+		{name: "released while another provider queues as many bytes", whileWaiting: true, act: func(t *testing.T, svc *Service) {
+			releaseHealthy(t, svc)
+			deleteKey(t, svc, "later")
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, adapter := newHangingService(t, "hung", hookedProvider("hung", 1, 12), hookedProvider("healthy", 2, 10))
+			putString(t, svc, "images", "first", "aaaa")
+			putString(t, svc, "images", "later", "llllllll")
+			if second := putString(t, svc, "images", "second", "bbbbbbbb"); second.ProviderAccountID != "healthy" {
+				t.Fatalf("second placed on %s", second.ProviderAccountID)
+			}
+			deleteKey(t, svc, "first")
+			// No cleanup worker runs, so the test alone decides when healthy is
+			// drained. This run holds the turn of the hung provider.
+			ran := make(chan struct{}, 1)
+			svc.startCleanupRun(t.Context(), "hung", ran)
+			waitStarted(t, adapter)
+			deleteKey(t, svc, "second")
+			// Only the PUT below, on this goroutine, calls the hook.
+			acted, waitedAnyway := false, false
+			svc.onReclaimBaseline = func(waiting bool) {
+				// What was released before the baseline needs no wait at all.
+				waitedAnyway = waitedAnyway || waiting && !tt.whileWaiting
+				if waiting == tt.whileWaiting && !acted {
+					acted = true
+					tt.act(t, svc)
+				}
+			}
+			svc.reclaimWaitFor, svc.reclaimFallbackWaitFor = 30*time.Second, 30*time.Second
+			got := timedPut(t.Context(), svc, "third", "cccccccc")
+			if !acted {
+				t.Fatal("the write did not reclaim")
+			}
+			if waitedAnyway {
+				t.Error("the write waited for bytes that were already released")
+			}
+			if got.err != nil || got.object.ProviderAccountID != "healthy" || got.elapsed > 3*time.Second {
+				t.Fatalf("PutObject() = %s, %v after %s", got.object.ProviderAccountID, got.err, got.elapsed)
+			}
+		})
 	}
 }
 

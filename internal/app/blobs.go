@@ -431,10 +431,23 @@ func (s *Service) reclaimCapacity(ctx context.Context, waited *reclaimBudget, mo
 		}
 		return total
 	}
+	baselineHook := func(waiting bool) {
+		if s.onReclaimBaseline != nil {
+			s.onReclaimBaseline(waiting)
+		}
+	}
+	baselineHook(false)
 	last := pending()
 	if last == 0 {
 		return ctx.Err()
 	}
+	// The caller was refused before the baseline was read, so bytes released in
+	// between never show as a drop below it. Whatever is released from here on
+	// does, unless as many bytes get queued meanwhile.
+	if ok, err := enough(); err != nil || ok {
+		return err
+	}
+	baselineHook(true)
 	ran := make(chan struct{}, 1)
 	run := func() {
 		for _, id := range providerIDs {
@@ -446,12 +459,16 @@ func (s *Service) reclaimCapacity(ctx context.Context, waited *reclaimBudget, mo
 	timer := time.NewTimer(poll)
 	defer timer.Stop()
 	for {
+		// Once polling is at its slowest, every tick also asks enough, so that a
+		// release hidden by newly queued bytes cannot stall the write.
+		recheck := false
 		select {
 		case <-ran:
 		case <-timer.C:
 			// Only the timer starts runs again: one that finds everything claimed
 			// elsewhere ends at once.
 			run()
+			recheck = poll == blobReclaimPollMax
 			poll = min(2*poll, blobReclaimPollMax)
 			timer.Reset(poll)
 		case <-waitCtx.Done():
@@ -467,7 +484,7 @@ func (s *Service) reclaimCapacity(ctx context.Context, waited *reclaimBudget, mo
 		if waitCtx.Err() != nil {
 			continue
 		}
-		if current < last || current == 0 {
+		if recheck || current < last || current == 0 {
 			if ok, err := enough(); err != nil || ok {
 				return err
 			}

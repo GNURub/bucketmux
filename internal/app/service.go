@@ -66,6 +66,10 @@ type Service struct {
 	// that can take it.
 	reclaimWaitFor         time.Duration
 	reclaimFallbackWaitFor time.Duration
+	// onReclaimBaseline, set only by tests, runs before a reclaim reads how many
+	// bytes are pending (waiting false) and again before it starts to wait for
+	// them, to interleave cleanups with it.
+	onReclaimBaseline func(waiting bool)
 	// afterObjectChange, set only by tests, runs after an index change
 	// committed, to interleave work with multi-step operations.
 	afterObjectChange func(store.ObjectChange)
