@@ -36,7 +36,7 @@ s3-like-switcher/
 | Admin UI/API | `internal/admin/handler.go` | Basic Auth, embedded template, REST APIs, destructive confirmations. |
 | DB schema and SQL | `internal/store/store.go` | Startup migrations, SQLite/Postgres dialects, job claiming. |
 | Provider backends | `internal/provider/` | Adapter interface plus local, S3-compatible, Azure Blob, Cloudinary, Vercel Blob. |
-| Placement policy | `internal/router/placement.go` | Priority, cost, capacity, `max_object_size_bytes`, `min_free_bytes`. |
+| Placement policy | `internal/router/placement.go`, `rendezvous.go` | Priority, cost, capacity, `max_object_size_bytes`, `min_free_bytes`; bucket placements restrict to shards. The rendezvous hash is frozen (golden vectors). |
 | Runtime config | `internal/config/config.go`, `config.example.yaml` | YAML first, then env overrides. |
 | Docker/CI | `Dockerfile`, `.github/workflows/docker-image.yml` | Tests, race, vet, lint, vulnerability scan and E2E jobs gate the multi-arch GHCR image. |
 | Local/multi-node examples | `docker-compose.single.yml`, `docker-compose.multiple.yml`, `examples/` | Multi-node uses Postgres, Redis, nginx `ip_hash`. |
