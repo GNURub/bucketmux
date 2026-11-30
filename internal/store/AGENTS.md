@@ -14,6 +14,7 @@
 | Provider/bucket/object CRUD | `store.go` | `UpsertProvider`, `UpsertBucket`, `UpdateBucket`; `GetObjectWithProvider` is the joined gateway hot path. |
 | Test fixtures | `fixtures_test.go`, `storetest/` | Unconditional writes exist only in test files; other packages use `storetest`. |
 | One-time data upgrades | `upgrades.go` | Recorded in `schema_upgrades`. |
+| Statement budget | `statement_counter.go` | Counts the statements of one context for tests. Only `tursoConn` counts; pass the request context to every request-path statement. |
 | Multipart staging | `multipart_staging.go`, `multipart_listing.go` | Staged-byte bound, expiry, keyset listing. |
 | Atomic index changes | `object_changes.go` | Generation compare-and-swap; releases blobs in the same transaction. |
 | Lock-state CAS | `lockstate.go` | Conditional version delete/restore/refresh and the locked `RewriteObjectAttributes`. |
@@ -49,7 +50,10 @@
 - `objects.attributes_blob` names the content that `s3_etag` and `headers_json` describe; every statement that writes the content columns must write it, or reads ignore both.
 - Do not change or destroy retention or legal hold with an unconditional write: every such write compares the lock state its author read.
 - `object_attributes` rows are removed with their `objects` row, so check them after taking the row lock and before deleting or swapping it.
-- Lock the current `objects` row before version rows.
+- Lock the current `objects` row before version and replica rows, also in data upgrades.
+- Delete `object_replicas` rows through `takeReplicas`: it resolves the alert of a row with `failed_since`, and only such a row may have an open one.
+- The Turso planner prefers an index with as many or more equality columns even when it matches far more rows: an index on `object_replicas(provider_account_id, status, ...)` took over single-row statements and the upgrade's `NOT EXISTS`. Do not add one; `defer`/`wake` use `idx_object_replicas_due`. After adding any index, run `plans_test.go` and add new statements on `object_replicas` or `alerts` to it.
+- The claim queries (`claimNewReplicasQuery`, `claimDueReplicasQuery`) each need their index; `replica_claim_test.go` checks both plans. Compare `next_attempt_at` with `<=` only (an empty value sorts first); an `OR` defeats the index.
 - Do not remove a row that references a blob without enqueueing its cleanup in the same transaction.
 - Start write transactions with `s.begin` or `s.inTx` so that `WriteTransactions` counts them; the hot paths have a tested budget.
 - Write only through `s.exec`, `s.inTx` or `s.begin` (and `defer end()`): they queue on `writeGate`, because a writer blocked inside the Turso driver busy-spins. Never call one of them while a write transaction is open (including from a callback run inside it) or with `*sql.Rows` still open: the first waits for itself until the busy timeout, the second keeps a pooled reader connection busy while it queues, which starves readers.

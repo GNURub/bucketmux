@@ -103,6 +103,7 @@ func (s *Service) recordProviderHealth(ctx context.Context, account domain.Provi
 		_ = s.Store.ClearProviderUnavailable(ctx, account.ID)
 		_ = s.Store.ResolveAlert(ctx, degradedKey)
 		_ = s.Store.ResolveAlert(ctx, credentialKey)
+		s.wakeReplicas(ctx, account.ID)
 		return
 	}
 	status := "unavailable"

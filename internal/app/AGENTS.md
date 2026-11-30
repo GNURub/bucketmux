@@ -50,7 +50,13 @@
 - `OpenObject` reads a selected byte range through `provider.RangeReader` when available; `ObjectContent.Partial` says whether the body is already positioned.
 - Write failures other than quota pause a provider for a limited time (`recordProviderWriteFailure`).
 - Reads never create buckets; return `ErrNoSuchBucket`. Only writes use `ensureBucket`.
-- Replication is asynchronous: primary object writes enqueue replica rows when bucket replication targets exist.
+- Replication is asynchronous: primary object writes enqueue replica rows when bucket replication targets exist. Every change that makes content current (write, version restore, trash restore) passes `ReplicaTargets`.
+- Replica retries are unlimited (`replicaRetryDelay`, then `replicaStaleRetryDelay` after 24 h). `failed` is reserved for copies that can never succeed (`failObjectReplicaPermanently`: the target provider is gone).
+- A target that takes no writes (`takesWrites`, mirroring the reservation SQL) is not a failure: `deferReplicas` gives the attempt back and postpones its due copies. Whatever makes a provider usable again calls `wakeReplicas`.
+- Replication pauses a target only through `recordReplicaWriteFailure`: credential and availability failures need a failing health test, throttling and quota a young row. One always-rejected object, or many, must not pause a healthy provider.
+- Never resolve replica alerts after a copy: the store resolves them when a row that records a failure is removed (`takeReplicas`).
+- Every replica read goes through `readWithFailover`: providers that are `readsUnlikely` come last, a failing primary after the healthy replicas. Version reads reach replicas only through `currentContentOfVersion` and `sameContentReplica`.
+- `hotpath_test.go` also fixes the SQL statement count of PUT, GET, HEAD and DELETE on a basic bucket (`store.WithStatementCounter`). A feature that is off must not change it.
 - Multipart and replicated uploads may spool to temp files under `Config.Server.DataDir`; always clean temp files.
 - Copy migrations create `ObjectReplica`; move migrations rewrite the primary `ObjectRecord` and require confirmation.
 

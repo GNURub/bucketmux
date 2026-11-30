@@ -144,6 +144,7 @@ func (c *tursoConn) BeginTx(ctx context.Context, options driver.TxOptions) (driv
 }
 
 func (c *tursoConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	countStatement(ctx)
 	return c.execute(ctx, query, func(ctx context.Context) (driver.Result, error) {
 		return c.engine.ExecContext(ctx, query, args)
 	})
@@ -199,6 +200,7 @@ func (c *tursoConn) autocommit() bool {
 // QueryContext passes ctx on: the driver checks it only before preparing, and
 // runs nothing until the rows are read.
 func (c *tursoConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	countStatement(ctx)
 	return c.engine.QueryContext(ctx, query, args)
 }
 
@@ -234,9 +236,15 @@ type tursoStmt struct {
 }
 
 func (s *tursoStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	countStatement(ctx)
 	return s.conn.execute(ctx, s.query, func(ctx context.Context) (driver.Result, error) {
 		return s.tursoEngineStmt.ExecContext(ctx, args)
 	})
+}
+
+func (s *tursoStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	countStatement(ctx)
+	return s.tursoEngineStmt.QueryContext(ctx, args)
 }
 
 // tursoTx gives the connection up for good unless the transaction verifiably

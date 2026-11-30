@@ -217,7 +217,7 @@ func (s *Store) replaceDependentRows(ctx context.Context, tx *sql.Tx, change Obj
 	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM object_attributes WHERE bucket = ? AND key = ?`), change.Bucket, change.Key); err != nil {
 		return err
 	}
-	replicas, err := s.takeReplicas(ctx, tx, `bucket = ? AND key = ?`, change.Bucket, change.Key)
+	replicas, err := s.takeReplicas(ctx, tx, replicasOfObject, change.Bucket, change.Key)
 	if err != nil {
 		return err
 	}
@@ -245,20 +245,38 @@ func sameBlob(a, b domain.ObjectRecord) bool {
 	return a.ProviderAccountID == b.ProviderAccountID && a.RemoteBucket == b.RemoteBucket && a.RemoteKey == b.RemoteKey
 }
 
-// takeReplicas deletes the matching replica rows and returns their blobs.
+const (
+	// replicasOfObject and oneReplica are the conditions takeReplicas is given.
+	replicasOfObject = `bucket = ? AND key = ?`
+	oneReplica       = `bucket = ? AND key = ? AND provider_account_id = ?`
+
+	takeReplicasSelect = `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, checksum_sha256, status, failed_since FROM object_replicas WHERE `
+	takeReplicasDelete = `DELETE FROM object_replicas WHERE `
+	lockReplicaQuery   = `UPDATE object_replicas SET status = status WHERE ` + oneReplica
+	updateReplicaQuery = `UPDATE object_replicas SET status = ?, error = ?, attempts = ?, max_attempts = ?, next_attempt_at = ?, failed_since = ?, updated_at = ? WHERE ` + oneReplica + ` AND generation = ? AND status <> 'succeeded'`
+)
+
+// takeReplicas deletes the matching replica rows and returns their blobs. A row
+// that failed may have an alert, which ends with it: only a row that records a
+// failure has an open one. Rows that never failed cost no statement.
 func (s *Store) takeReplicas(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]domain.ObjectRecord, error) {
-	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, checksum_sha256 FROM object_replicas WHERE `+where), args...)
+	rows, err := tx.QueryContext(ctx, s.rebind(takeReplicasSelect+where), args...)
 	if err != nil {
 		return nil, err
 	}
 	var blobs []domain.ObjectRecord
+	var alerts []string
 	for rows.Next() {
 		var record domain.ObjectRecord
-		if err := rows.Scan(&record.Bucket, &record.Key, &record.ProviderAccountID, &record.RemoteBucket, &record.RemoteKey, &record.Size, &record.ChecksumSHA256); err != nil {
+		var status, failedSince string
+		if err := rows.Scan(&record.Bucket, &record.Key, &record.ProviderAccountID, &record.RemoteBucket, &record.RemoteKey, &record.Size, &record.ChecksumSHA256, &status, &failedSince); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
 		blobs = append(blobs, record)
+		if failedSince != "" || status == "failed" {
+			alerts = append(alerts, domain.ReplicaAlertKey(record.Bucket, record.Key, record.ProviderAccountID))
+		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
@@ -266,8 +284,16 @@ func (s *Store) takeReplicas(ctx context.Context, tx *sql.Tx, where string, args
 	if len(blobs) == 0 {
 		return nil, nil
 	}
-	_, err = tx.ExecContext(ctx, s.rebind(`DELETE FROM object_replicas WHERE `+where), args...)
-	return blobs, err
+	if _, err := tx.ExecContext(ctx, s.rebind(takeReplicasDelete+where), args...); err != nil {
+		return nil, err
+	}
+	slices.Sort(alerts)
+	for _, alert := range alerts {
+		if _, err := tx.ExecContext(ctx, s.rebind(resolveAlertQuery), resolveAlertArgs(alert)...); err != nil {
+			return nil, fmt.Errorf("resolve replica alert: %w", err)
+		}
+	}
+	return blobs, nil
 }
 
 // Relocation moves the content of the current generation to another blob.
@@ -299,7 +325,7 @@ func (s *Store) RelocateObject(ctx context.Context, move Relocation) ([]string, 
 		if err := s.txExpectOne(ctx, tx, ErrGenerationConflict, `UPDATE objects SET provider_account_id = ?, remote_bucket = ?, remote_key = ?, size = ?, content_type = ?, etag = ?, checksum_sha256 = ?, s3_etag = ?, headers_json = ?, attributes_blob = ? WHERE `+generationMatch, append(args, generationArgs(move.From)...)...); err != nil {
 			return err
 		}
-		released, err := s.takeReplicas(ctx, tx, `bucket = ? AND key = ? AND provider_account_id = ?`, to.Bucket, to.Key, to.ProviderAccountID)
+		released, err := s.takeReplicas(ctx, tx, oneReplica, to.Bucket, to.Key, to.ProviderAccountID)
 		if err != nil {
 			return err
 		}
@@ -365,7 +391,7 @@ func (s *Store) CommitObjectReplica(ctx context.Context, replica domain.ObjectRe
 		if err := s.lockGeneration(ctx, tx, replica.Bucket, replica.Key, replica.Generation, replica.ProviderAccountID); err != nil {
 			return err
 		}
-		previous, err := s.takeReplicas(ctx, tx, `bucket = ? AND key = ? AND provider_account_id = ?`, replica.Bucket, replica.Key, replica.ProviderAccountID)
+		previous, err := s.takeReplicas(ctx, tx, oneReplica, replica.Bucket, replica.Key, replica.ProviderAccountID)
 		if err != nil {
 			return err
 		}
@@ -390,10 +416,10 @@ func (s *Store) RemoveObjectReplica(ctx context.Context, bucket, key, providerID
 	var cleanups []string
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		// Writing first avoids a read-to-write transaction upgrade.
-		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE object_replicas SET status = status WHERE bucket = ? AND key = ? AND provider_account_id = ?`), bucket, key, providerID); err != nil {
+		if _, err := tx.ExecContext(ctx, s.rebind(lockReplicaQuery), bucket, key, providerID); err != nil {
 			return err
 		}
-		removed, err := s.takeReplicas(ctx, tx, `bucket = ? AND key = ? AND provider_account_id = ?`, bucket, key, providerID)
+		removed, err := s.takeReplicas(ctx, tx, oneReplica, bucket, key, providerID)
 		if err != nil {
 			return err
 		}
@@ -440,8 +466,8 @@ func blobCleanupID(record domain.ObjectRecord) string {
 // creates a row, touches another generation or downgrades a finished replica,
 // and reports whether it applied.
 func (s *Store) UpdateObjectReplicaState(ctx context.Context, replica domain.ObjectReplica) (bool, error) {
-	return s.execOne(ctx, `UPDATE object_replicas SET status = ?, error = ?, attempts = ?, max_attempts = ?, next_attempt_at = ?, updated_at = ? WHERE bucket = ? AND key = ? AND provider_account_id = ? AND generation = ? AND status <> 'succeeded'`,
-		replica.Status, replica.Error, replica.Attempts, replica.MaxAttempts, formatOptionalTime(replica.NextAttemptAt), time.Now().UTC().Format(time.RFC3339Nano),
+	return s.execOne(ctx, updateReplicaQuery,
+		replica.Status, replica.Error, replica.Attempts, replica.MaxAttempts, formatOptionalTime(replica.NextAttemptAt), formatOptionalTime(replica.FailedSince), time.Now().UTC().Format(time.RFC3339Nano),
 		replica.Bucket, replica.Key, replica.ProviderAccountID, replica.Generation)
 }
 

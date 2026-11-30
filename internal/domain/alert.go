@@ -17,6 +17,11 @@ const (
 	AlertStatusResolved   = "resolved"
 )
 
+// ReplicaAlertKey is the dedupe key of the one alert of a replica.
+func ReplicaAlertKey(bucket, key, providerID string) string {
+	return "replica:" + bucket + ":" + key + ":" + providerID
+}
+
 type Alert struct {
 	ID                string    `json:"id"`
 	DedupeKey         string    `json:"dedupe_key"`

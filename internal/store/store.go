@@ -39,6 +39,9 @@ type Store struct {
 	vectorConfig  config.VectorSearchConfig
 	// writes counts write transactions, the dominant cost of the hot paths.
 	writes atomic.Uint64
+	// replicaClaims counts replica claims, which share them between new copies
+	// and retries.
+	replicaClaims atomic.Uint64
 	// writeGate queues the writers of the embedded database; nil for PostgreSQL.
 	writeGate *writeGate
 }
@@ -741,9 +744,22 @@ DELETE FROM object_attributes WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.
 		{"attempts", "INTEGER NOT NULL DEFAULT 0"},
 		{"max_attempts", "INTEGER NOT NULL DEFAULT 5"},
 		{"next_attempt_at", "TEXT NOT NULL DEFAULT ''"},
+		{"failed_since", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.addColumnIfMissing(ctx, executor, "object_replicas", column.name, column.definition); err != nil {
 			return err
+		}
+	}
+	// The claim queries need these, on columns that older tables only have now.
+	// The second also bounds the changes of all the copies of one target. Do not
+	// index replicas by provider: the planner of the embedded database then
+	// prefers it to the key of a row.
+	for _, statement := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_object_replicas_new ON object_replicas(status, attempts, next_attempt_at, updated_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_object_replicas_due ON object_replicas(status, next_attempt_at, updated_at)`,
+	} {
+		if _, err := executor.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("create replica index: %w", err)
 		}
 	}
 	if err := s.addColumnIfMissing(ctx, executor, "wasm_plugin_jobs", "source_updated_at", "TEXT NOT NULL DEFAULT ''"); err != nil {
@@ -1303,8 +1319,8 @@ func replicaUpsert(replica domain.ObjectReplica) (string, []any) {
 		replica.NextAttemptAt = now
 	}
 	return `
-INSERT INTO object_replicas (bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, generation, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO object_replicas (bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, generation, created_at, updated_at, failed_since)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(bucket, key, provider_account_id) DO UPDATE SET
   remote_bucket=excluded.remote_bucket,
   remote_key=excluded.remote_key,
@@ -1317,12 +1333,13 @@ ON CONFLICT(bucket, key, provider_account_id) DO UPDATE SET
   max_attempts=excluded.max_attempts,
   next_attempt_at=excluded.next_attempt_at,
   generation=excluded.generation,
-  updated_at=excluded.updated_at
-`, []any{replica.Bucket, replica.Key, replica.ProviderAccountID, replica.RemoteBucket, replica.RemoteKey, replica.Size, replica.ETag, replica.ChecksumSHA256, replica.Status, replica.Error, replica.Attempts, replica.MaxAttempts, replica.NextAttemptAt.Format(time.RFC3339Nano), replica.Generation, replica.CreatedAt.Format(time.RFC3339Nano), replica.UpdatedAt.Format(time.RFC3339Nano)}
+  updated_at=excluded.updated_at,
+  failed_since=excluded.failed_since
+`, []any{replica.Bucket, replica.Key, replica.ProviderAccountID, replica.RemoteBucket, replica.RemoteKey, replica.Size, replica.ETag, replica.ChecksumSHA256, replica.Status, replica.Error, replica.Attempts, replica.MaxAttempts, replica.NextAttemptAt.Format(time.RFC3339Nano), replica.Generation, replica.CreatedAt.Format(time.RFC3339Nano), replica.UpdatedAt.Format(time.RFC3339Nano), formatOptionalTime(replica.FailedSince)}
 }
 
 func (s *Store) ListObjectReplicas(ctx context.Context, bucket, key string) ([]domain.ObjectReplica, error) {
-	rows, err := s.query(ctx, `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, generation, created_at, updated_at FROM object_replicas WHERE bucket = ? AND key = ? ORDER BY provider_account_id ASC`, bucket, key)
+	rows, err := s.query(ctx, listObjectReplicasQuery, bucket, key)
 	if err != nil {
 		return nil, err
 	}
@@ -1338,8 +1355,47 @@ func (s *Store) ListObjectReplicas(ctx context.Context, bucket, key string) ([]d
 	return out, rows.Err()
 }
 
+// Copies that were never attempted go first, so that a failing backlog cannot
+// delay them. One claim in replicaRetryShare takes the longest due copy of any
+// kind instead, so that retries keep running while new copies keep arriving.
+// An empty next_attempt_at sorts before every time, so it is due too.
+const (
+	replicaRetryShare = 4
+
+	claimNewReplicasQuery = `SELECT bucket, key, provider_account_id FROM object_replicas WHERE status = ? AND attempts = 0 AND next_attempt_at <= ? ORDER BY next_attempt_at ASC, updated_at ASC LIMIT 5`
+	claimDueReplicasQuery = `SELECT bucket, key, provider_account_id FROM object_replicas WHERE status = ? AND next_attempt_at <= ? ORDER BY next_attempt_at ASC, updated_at ASC LIMIT 5`
+)
+
+// Statements on replica rows whose query plans plans_test.go checks.
+const (
+	// Retries have no limit, so the counter stops growing before it could
+	// overflow.
+	claimReplicaQuery        = `UPDATE object_replicas SET status = ?, error = '', attempts = CASE WHEN attempts < 1000000 THEN attempts + 1 ELSE attempts END, updated_at = ? WHERE bucket = ? AND key = ? AND provider_account_id = ? AND status = ?`
+	deferClaimedReplicaQuery = `UPDATE object_replicas SET status = 'pending', attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, error = ?, next_attempt_at = ?, updated_at = ? WHERE bucket = ? AND key = ? AND provider_account_id = ? AND generation = ? AND status = 'running'`
+	deferTargetReplicasQuery = `UPDATE object_replicas SET error = ?, next_attempt_at = ?, updated_at = ? WHERE provider_account_id = ? AND status = 'pending' AND next_attempt_at <= ?`
+	wakeTargetReplicasQuery  = `UPDATE object_replicas SET next_attempt_at = ?, updated_at = ? WHERE provider_account_id = ? AND status = 'pending' AND next_attempt_at > ?`
+	recoverStaleReplicaQuery = `UPDATE object_replicas SET status = ?, error = ?, updated_at = ? WHERE status = ? AND updated_at < ?`
+	heartbeatReplicaQuery    = `UPDATE object_replicas SET updated_at = ? WHERE bucket = ? AND key = ? AND provider_account_id = ? AND status = ?`
+	listObjectReplicasQuery  = `SELECT bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, generation, created_at, updated_at, failed_since FROM object_replicas WHERE bucket = ? AND key = ? ORDER BY provider_account_id ASC`
+)
+
 func (s *Store) ClaimNextObjectReplica(ctx context.Context) (domain.ObjectReplica, bool, error) {
-	rows, err := s.query(ctx, `SELECT bucket, key, provider_account_id FROM object_replicas WHERE status = ? AND (next_attempt_at = '' OR next_attempt_at <= ?) ORDER BY next_attempt_at ASC, updated_at ASC LIMIT 5`, "pending", time.Now().UTC().Format(time.RFC3339Nano))
+	queries := []string{claimNewReplicasQuery, claimDueReplicasQuery}
+	if s.replicaClaims.Add(1)%replicaRetryShare == 0 {
+		queries = queries[1:]
+	}
+	for _, query := range queries {
+		replica, claimed, err := s.claimObjectReplica(ctx, query)
+		if err != nil || claimed {
+			return replica, claimed, err
+		}
+	}
+	return domain.ObjectReplica{}, false, nil
+}
+
+// claimObjectReplica claims the first candidate of query that is still pending.
+func (s *Store) claimObjectReplica(ctx context.Context, query string) (domain.ObjectReplica, bool, error) {
+	rows, err := s.query(ctx, query, "pending", time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return domain.ObjectReplica{}, false, err
 	}
@@ -1361,7 +1417,7 @@ func (s *Store) ClaimNextObjectReplica(ctx context.Context) (domain.ObjectReplic
 	}
 	for _, candidate := range candidates {
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		res, err := s.exec(ctx, `UPDATE object_replicas SET status = ?, error = '', attempts = attempts + 1, updated_at = ? WHERE bucket = ? AND key = ? AND provider_account_id = ? AND status = ?`, "running", now, candidate.Bucket, candidate.Key, candidate.ProviderAccountID, "pending")
+		res, err := s.exec(ctx, claimReplicaQuery, "running", now, candidate.Bucket, candidate.Key, candidate.ProviderAccountID, "pending")
 		if err != nil {
 			return domain.ObjectReplica{}, false, err
 		}
@@ -1381,8 +1437,34 @@ func (s *Store) ClaimNextObjectReplica(ctx context.Context) (domain.ObjectReplic
 	return domain.ObjectReplica{}, false, nil
 }
 
+// DeferObjectReplicas postpones, to until, the claimed copy and every other due
+// copy of its target, which cannot take them for now. Nothing was attempted, so
+// the attempt the claim counted is given back and no failure is recorded.
+func (s *Store) DeferObjectReplicas(ctx context.Context, claimed domain.ObjectReplica, until time.Time, reason string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	deferred := until.UTC().Format(time.RFC3339Nano)
+	if _, err := s.exec(ctx, deferClaimedReplicaQuery, reason, deferred, now, claimed.Bucket, claimed.Key, claimed.ProviderAccountID, claimed.Generation); err != nil {
+		return fmt.Errorf("defer object replica: %w", err)
+	}
+	if _, err := s.exec(ctx, deferTargetReplicasQuery, reason, deferred, now, claimed.ProviderAccountID, now); err != nil {
+		return fmt.Errorf("defer the object replicas of a provider: %w", err)
+	}
+	return nil
+}
+
+// WakeObjectReplicas makes every waiting copy of a target due now, and returns
+// how many there were.
+func (s *Store) WakeObjectReplicas(ctx context.Context, providerID string) (int64, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := s.exec(ctx, wakeTargetReplicasQuery, now, now, providerID, now)
+	if err != nil {
+		return 0, fmt.Errorf("wake the object replicas of a provider: %w", err)
+	}
+	return result.RowsAffected()
+}
+
 func (s *Store) RecoverStaleObjectReplicas(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.exec(ctx, `UPDATE object_replicas SET status = ?, error = ?, updated_at = ? WHERE status = ? AND updated_at < ?`, "pending", "recovered after worker interruption", time.Now().UTC().Format(time.RFC3339Nano), "running", cutoff.UTC().Format(time.RFC3339Nano))
+	res, err := s.exec(ctx, recoverStaleReplicaQuery, "pending", "recovered after worker interruption", time.Now().UTC().Format(time.RFC3339Nano), "running", cutoff.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return 0, fmt.Errorf("recover stale object replicas: %w", err)
 	}
@@ -1390,7 +1472,7 @@ func (s *Store) RecoverStaleObjectReplicas(ctx context.Context, cutoff time.Time
 }
 
 func (s *Store) TouchObjectReplica(ctx context.Context, bucket, key, providerID string) error {
-	res, err := s.exec(ctx, `UPDATE object_replicas SET updated_at = ? WHERE bucket = ? AND key = ? AND provider_account_id = ? AND status = ?`, time.Now().UTC().Format(time.RFC3339Nano), bucket, key, providerID, "running")
+	res, err := s.exec(ctx, heartbeatReplicaQuery, time.Now().UTC().Format(time.RFC3339Nano), bucket, key, providerID, "running")
 	if err != nil {
 		return fmt.Errorf("touch object replica: %w", err)
 	}
@@ -1590,10 +1672,11 @@ func scanObjectWithProvider(row scanner) (domain.ObjectRecord, domain.ProviderAc
 
 func scanObjectReplica(row scanner) (domain.ObjectReplica, error) {
 	var replica domain.ObjectReplica
-	var created, updated, nextAttempt string
-	if err := row.Scan(&replica.Bucket, &replica.Key, &replica.ProviderAccountID, &replica.RemoteBucket, &replica.RemoteKey, &replica.Size, &replica.ETag, &replica.ChecksumSHA256, &replica.Status, &replica.Error, &replica.Attempts, &replica.MaxAttempts, &nextAttempt, &replica.Generation, &created, &updated); err != nil {
+	var created, updated, nextAttempt, failedSince string
+	if err := row.Scan(&replica.Bucket, &replica.Key, &replica.ProviderAccountID, &replica.RemoteBucket, &replica.RemoteKey, &replica.Size, &replica.ETag, &replica.ChecksumSHA256, &replica.Status, &replica.Error, &replica.Attempts, &replica.MaxAttempts, &nextAttempt, &replica.Generation, &created, &updated, &failedSince); err != nil {
 		return replica, err
 	}
+	replica.FailedSince = parseOptionalTime(failedSince)
 	replica.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	replica.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 	replica.NextAttemptAt = parseOptionalTime(nextAttempt)

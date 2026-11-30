@@ -317,6 +317,9 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 		if err := s.Store.UpsertProvider(ctx, account); err != nil {
 			return fmt.Errorf("bootstrap provider %s: %w", p.ID, err)
 		}
+		if exists && !stored.Enabled && enabled {
+			s.wakeReplicas(ctx, p.ID)
+		}
 	}
 	return nil
 }
@@ -641,22 +644,163 @@ func (s *Service) openCurrentObject(ctx context.Context, bucket, key string, sel
 	}
 }
 
-// readCurrentObject reads obj from its primary, falling back to the replicas of
-// the same generation.
+// readCurrentObject reads obj from its primary and from the replicas of the same
+// generation, in the order readWithFailover gives them.
 func (s *Service) readCurrentObject(ctx context.Context, obj domain.ObjectRecord, account domain.ProviderAccount, selected RangeSelector) (ObjectContent, error) {
-	account, adapter, primaryErr := s.providerForReplica(ctx, account)
-	if primaryErr == nil {
-		content, getErr := readBlob(ctx, adapter, account, obj, obj, selected)
-		if getErr == nil {
-			return content, nil
+	content, err := readWithFailover(readsUnlikely(account, time.Now()), func() (ObjectContent, error) {
+		account, adapter, err := s.providerForReplica(ctx, account)
+		if err != nil {
+			return ObjectContent{}, err
 		}
-		primaryErr = getErr
+		return readBlob(ctx, adapter, account, obj, obj, selected)
+	}, s.replicaCopies(ctx, obj, usableReplica), s.readCopy(ctx, obj, selected))
+	if err != nil {
+		return ObjectContent{Object: obj}, fmt.Errorf("read primary and replicas: %w", err)
 	}
-	content, fallbackErr := s.getObjectFromReplica(ctx, obj, selected)
-	if fallbackErr == nil {
-		return content, nil
+	return content, nil
+}
+
+// takesWrites reports whether ReserveProviderCapacity may accept the provider
+// now: it is enabled, and has no availability status but an expired pause.
+func takesWrites(account domain.ProviderAccount, now time.Time) bool {
+	if !account.Enabled {
+		return false
 	}
-	return ObjectContent{Object: obj}, fmt.Errorf("read primary and replicas: %w", errors.Join(primaryErr, fallbackErr))
+	switch account.AvailabilityStatus {
+	case "":
+		return true
+	case "throttled", "unavailable", "credentials":
+		return !account.UnavailableUntil.IsZero() && !account.UnavailableUntil.After(now)
+	default:
+		return false
+	}
+}
+
+// readsUnlikely reports a provider known to fail for now: after a recent failure
+// whose pause still runs, or since a health test that failed, which sets no
+// deadline. An exhausted quota only refuses writes.
+func readsUnlikely(account domain.ProviderAccount, now time.Time) bool {
+	switch account.AvailabilityStatus {
+	case "throttled", "unavailable", "credentials":
+		return account.UnavailableUntil.IsZero() || account.UnavailableUntil.After(now)
+	default:
+		return false
+	}
+}
+
+// replicaCopy is a replica and the provider that holds it.
+type replicaCopy struct {
+	replica domain.ObjectReplica
+	account domain.ProviderAccount
+}
+
+// replicaSet are the copies that may serve a record, those on providers that are
+// known to fail apart. failures says why other usable replicas cannot be read.
+type replicaSet struct {
+	ready, down []replicaCopy
+	failures    []error
+}
+
+// readWithFailover reads from the primary, then from the replicas. Copies on
+// providers that are known to fail come after everything else. With primaryDown
+// the primary is one of those, tried after the healthy replicas and before the
+// others. The error joins the failure of the primary and those of the replicas.
+func readWithFailover[T any](primaryDown bool, primary func() (T, error), replicas func() (replicaSet, error), read func(replicaCopy) (T, error)) (T, error) {
+	var primaryErr error
+	readPrimary := func() (T, bool) {
+		result, err := primary()
+		primaryErr = err
+		return result, err == nil
+	}
+	if !primaryDown {
+		if result, ok := readPrimary(); ok {
+			return result, nil
+		}
+	}
+	set, err := replicas()
+	failures := set.failures
+	if err != nil {
+		failures = append(failures, err)
+	}
+	readFirstOf := func(copies []replicaCopy) (T, bool) {
+		for _, candidate := range copies {
+			result, err := read(candidate)
+			if err == nil {
+				return result, true
+			}
+			failures = append(failures, fmt.Errorf("replica %s: %w", candidate.replica.ProviderAccountID, err))
+		}
+		var none T
+		return none, false
+	}
+	if result, ok := readFirstOf(set.ready); ok {
+		return result, nil
+	}
+	if primaryDown {
+		if result, ok := readPrimary(); ok {
+			return result, nil
+		}
+	}
+	if result, ok := readFirstOf(set.down); ok {
+		return result, nil
+	}
+	if len(failures) == 0 {
+		failures = []error{errors.New("no completed replicas are available")}
+	}
+	var none T
+	return none, errors.Join(primaryErr, errors.Join(failures...))
+}
+
+// replicaCopies lists, when asked to, the replicas that usable accepts for
+// record.
+func (s *Service) replicaCopies(ctx context.Context, record domain.ObjectRecord, usable replicaFilter) func() (replicaSet, error) {
+	return func() (replicaSet, error) {
+		var set replicaSet
+		replicas, err := s.Store.ListObjectReplicas(ctx, record.Bucket, record.Key)
+		if err != nil {
+			return set, err
+		}
+		now := time.Now()
+		for _, replica := range replicas {
+			if !usable(record, replica) {
+				continue
+			}
+			account, err := s.Store.GetProvider(ctx, replica.ProviderAccountID)
+			switch {
+			case err != nil:
+				set.failures = append(set.failures, fmt.Errorf("replica %s unavailable: %w", replica.ProviderAccountID, err))
+			case !account.Enabled:
+				set.failures = append(set.failures, fmt.Errorf("replica %s is disabled", replica.ProviderAccountID))
+			case readsUnlikely(account, now):
+				set.down = append(set.down, replicaCopy{replica: replica, account: account})
+			default:
+				set.ready = append(set.ready, replicaCopy{replica: replica, account: account})
+			}
+		}
+		return set, nil
+	}
+}
+
+// readCopy reads the selected content of record from one replica.
+func (s *Service) readCopy(ctx context.Context, record domain.ObjectRecord, selected RangeSelector) func(replicaCopy) (ObjectContent, error) {
+	return func(source replicaCopy) (ObjectContent, error) {
+		account, adapter, err := s.providerForReplica(ctx, source.account)
+		if err != nil {
+			return ObjectContent{}, err
+		}
+		return readBlob(ctx, adapter, account, objectRecordForReplica(record, source.replica), record, selected)
+	}
+}
+
+// headCopy asks one replica about record.
+func (s *Service) headCopy(ctx context.Context, record domain.ObjectRecord) func(replicaCopy) (domain.ObjectRecord, error) {
+	return func(source replicaCopy) (domain.ObjectRecord, error) {
+		account, adapter, err := s.providerForReplica(ctx, source.account)
+		if err != nil {
+			return record, err
+		}
+		return adapter.Head(ctx, account, objectRecordForReplica(record, source.replica))
+	}
 }
 
 func sameLocation(a, b domain.ObjectRecord) bool {
@@ -677,99 +821,23 @@ func (s *Service) HeadObject(ctx context.Context, bucket, key string) (domain.Ob
 	if err != nil {
 		return obj, err
 	}
-	account, adapter, primaryErr := s.providerForReplica(ctx, account)
-	if primaryErr == nil {
-		head, headErr := adapter.Head(ctx, account, obj)
-		if headErr == nil {
-			head = asIndexed(head, obj)
-			_ = s.Store.HydrateObjectAttributes(ctx, &head)
-			return head, nil
-		}
-		primaryErr = headErr
-	}
-	head, fallbackErr := s.headObjectFromReplica(ctx, obj)
-	if fallbackErr == nil {
-		head = asIndexed(head, obj)
-		_ = s.Store.HydrateObjectAttributes(ctx, &head)
-		return head, nil
-	}
-	return obj, fmt.Errorf("head primary and replicas: %w", errors.Join(primaryErr, fallbackErr))
-}
-
-func (s *Service) getObjectFromReplica(ctx context.Context, primary domain.ObjectRecord, selected RangeSelector) (ObjectContent, error) {
-	failed := ObjectContent{Object: primary}
-	replicas, err := s.Store.ListObjectReplicas(ctx, primary.Bucket, primary.Key)
-	if err != nil {
-		return failed, err
-	}
-	var failures []error
-	for _, replica := range replicas {
-		if !usableReplica(primary, replica) {
-			continue
-		}
-		account, err := s.Store.GetProvider(ctx, replica.ProviderAccountID)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("replica %s unavailable: %w", replica.ProviderAccountID, err))
-			continue
-		}
-		if !account.Enabled {
-			failures = append(failures, fmt.Errorf("replica %s is disabled", replica.ProviderAccountID))
-			continue
-		}
+	head, err := readWithFailover(readsUnlikely(account, time.Now()), func() (domain.ObjectRecord, error) {
 		account, adapter, err := s.providerForReplica(ctx, account)
 		if err != nil {
-			failures = append(failures, fmt.Errorf("replica %s: %w", replica.ProviderAccountID, err))
-			continue
+			return obj, err
 		}
-		candidate := objectRecordForReplica(primary, replica)
-		content, err := readBlob(ctx, adapter, account, candidate, primary, selected)
-		if err == nil {
-			return content, nil
-		}
-		failures = append(failures, fmt.Errorf("replica %s: %w", replica.ProviderAccountID, err))
+		return adapter.Head(ctx, account, obj)
+	}, s.replicaCopies(ctx, obj, usableReplica), s.headCopy(ctx, obj))
+	if err != nil {
+		return obj, fmt.Errorf("head primary and replicas: %w", err)
 	}
-	if len(failures) == 0 {
-		return failed, errors.New("no completed replicas are available")
-	}
-	return failed, errors.Join(failures...)
+	head = asIndexed(head, obj)
+	_ = s.Store.HydrateObjectAttributes(ctx, &head)
+	return head, nil
 }
 
-func (s *Service) headObjectFromReplica(ctx context.Context, primary domain.ObjectRecord) (domain.ObjectRecord, error) {
-	replicas, err := s.Store.ListObjectReplicas(ctx, primary.Bucket, primary.Key)
-	if err != nil {
-		return primary, err
-	}
-	var failures []error
-	for _, replica := range replicas {
-		if !usableReplica(primary, replica) {
-			continue
-		}
-		account, err := s.Store.GetProvider(ctx, replica.ProviderAccountID)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("replica %s unavailable: %w", replica.ProviderAccountID, err))
-			continue
-		}
-		if !account.Enabled {
-			failures = append(failures, fmt.Errorf("replica %s is disabled", replica.ProviderAccountID))
-			continue
-		}
-		account, adapter, err := s.providerForReplica(ctx, account)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("replica %s: %w", replica.ProviderAccountID, err))
-			continue
-		}
-		candidate := objectRecordForReplica(primary, replica)
-		head, err := adapter.Head(ctx, account, candidate)
-		if err == nil {
-			return head, nil
-		}
-		failures = append(failures, fmt.Errorf("replica %s: %w", replica.ProviderAccountID, err))
-	}
-	if len(failures) == 0 {
-		return primary, errors.New("no completed replicas are available")
-	}
-	return primary, errors.Join(failures...)
-}
+// replicaFilter reports whether a replica may serve the content of a record.
+type replicaFilter func(domain.ObjectRecord, domain.ObjectReplica) bool
 
 // asIndexed completes what a provider or replica reported with what the index
 // says about the object. Clients must see the same ETag, size, type, headers and

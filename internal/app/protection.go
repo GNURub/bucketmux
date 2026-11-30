@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/gnurub/bucketmux/internal/domain"
@@ -459,12 +460,50 @@ func (s *Service) OpenObject(ctx context.Context, bucket, key, versionID string,
 		return ObjectContent{Object: object}, store.ErrNotFound
 	}
 	account, adapter, err := s.providerForObject(ctx, object)
-	if err != nil {
-		return ObjectContent{Object: object}, err
+	var content ObjectContent
+	if err == nil {
+		content, err = readBlob(ctx, adapter, account, object, object, selected)
 	}
-	content, err := readBlob(ctx, adapter, account, object, object, selected)
+	if err != nil {
+		source, current := s.currentContentOfVersion(ctx, object)
+		if !current {
+			return ObjectContent{Object: object}, err
+		}
+		primaryErr := err
+		content, err = readWithFailover(false, func() (ObjectContent, error) { return ObjectContent{}, primaryErr }, s.replicaCopies(ctx, source, sameContentReplica), s.readCopy(ctx, source, selected))
+		if err != nil {
+			return ObjectContent{Object: object}, fmt.Errorf("read version and replicas: %w", err)
+		}
+	}
 	content.Object = asIndexed(content.Object, object)
-	return content, err
+	return content, nil
+}
+
+// currentContentOfVersion reports whether the current object holds exactly the
+// content of version, and then returns version with the current generation, which
+// is what its replicas are copies of. Replicas of any other version are gone.
+func (s *Service) currentContentOfVersion(ctx context.Context, version domain.ObjectRecord) (domain.ObjectRecord, bool) {
+	if version.VersionID == "" || version.ChecksumSHA256 == "" {
+		return version, false
+	}
+	current, err := s.Store.GetObject(ctx, version.Bucket, version.Key)
+	if err != nil {
+		return version, false
+	}
+	if err := s.Store.HydrateObjectAttributes(ctx, &current); err != nil {
+		return version, false
+	}
+	if current.VersionID != version.VersionID || current.Size != version.Size || !strings.EqualFold(current.ChecksumSHA256, version.ChecksumSHA256) {
+		return version, false
+	}
+	version.Generation = current.Generation
+	return version, true
+}
+
+// sameContentReplica is usableReplica for a version, which also demands that the
+// replica records the very checksum of that version.
+func sameContentReplica(source domain.ObjectRecord, replica domain.ObjectReplica) bool {
+	return usableReplica(source, replica) && strings.EqualFold(replica.ChecksumSHA256, source.ChecksumSHA256)
 }
 
 func (s *Service) HeadObjectVersion(ctx context.Context, bucket, key, versionID string) (domain.ObjectRecord, error) {
@@ -481,11 +520,22 @@ func (s *Service) HeadObjectVersion(ctx context.Context, bucket, key, versionID 
 		return object, store.ErrNotFound
 	}
 	account, adapter, err := s.providerForObject(ctx, object)
-	if err != nil {
-		return object, err
+	var head domain.ObjectRecord
+	if err == nil {
+		head, err = adapter.Head(ctx, account, object)
 	}
-	head, err := adapter.Head(ctx, account, object)
-	return asIndexed(head, object), err
+	if err != nil {
+		source, current := s.currentContentOfVersion(ctx, object)
+		if !current {
+			return object, err
+		}
+		primaryErr := err
+		head, err = readWithFailover(false, func() (domain.ObjectRecord, error) { return object, primaryErr }, s.replicaCopies(ctx, source, sameContentReplica), s.headCopy(ctx, source))
+		if err != nil {
+			return object, fmt.Errorf("head version and replicas: %w", err)
+		}
+	}
+	return asIndexed(head, object), nil
 }
 
 func (s *Service) RestoreTrashObject(ctx context.Context, id string) (domain.ObjectRecord, error) {
@@ -503,15 +553,28 @@ func (s *Service) RestoreTrashObject(ctx context.Context, id string) (domain.Obj
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return domain.ObjectRecord{}, err
 	}
+	// A missing bucket has no targets; the change below refuses it.
+	bucket, err := s.Store.GetBucket(ctx, trash.Object.Bucket)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return domain.ObjectRecord{}, err
+	}
 	restored := trash.Object
+	targets := replicaTargets(bucket, restored.ProviderAccountID)
+	restored.ReplicaStatus = "none"
+	if len(targets) > 0 {
+		restored.ReplicaStatus = "pending"
+	}
 	restored.Generation = newGeneration()
 	restored.UpdatedAt = time.Now().UTC()
-	err = s.applyObjectChange(ctx, store.ObjectChange{Bucket: restored.Bucket, Key: restored.Key, Next: &restored, RemoveTrash: &trash})
+	err = s.applyObjectChange(ctx, store.ObjectChange{Bucket: restored.Bucket, Key: restored.Key, Next: &restored, RemoveTrash: &trash, ReplicaTargets: targets})
 	if errors.Is(err, store.ErrGenerationConflict) {
 		return domain.ObjectRecord{}, fmt.Errorf("object already exists")
 	}
 	if err != nil {
 		return domain.ObjectRecord{}, err
+	}
+	if len(targets) > 0 {
+		signalWorker(s.replicationWake)
 	}
 	return restored, nil
 }

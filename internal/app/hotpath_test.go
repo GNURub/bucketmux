@@ -67,6 +67,48 @@ func TestObjectHotPathsStayWithinTheirWriteTransactionBudget(t *testing.T) {
 	}
 }
 
+// Every statement is a round trip on the request path, so the basic bucket has
+// a fixed budget that features which are off must not change. Only statements
+// run for the context of the request are counted, which excludes workers.
+func TestObjectRequestsStayWithinTheirStatementBudget(t *testing.T) {
+	svc, _ := newBlobTestService(t, nil)
+	putString(t, svc, "images", "seed", "seed")
+	put := func(content string) func(context.Context) error {
+		return func(ctx context.Context) error {
+			_, err := svc.PutObject(ctx, domain.PutObjectInput{Bucket: "images", Key: "k", Size: int64(len(content))}, strings.NewReader(content))
+			return err
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		want uint64
+		run  func(context.Context) error
+	}{
+		{name: "put new key", want: 16, run: put("first")},
+		{name: "overwrite", want: 21, run: put("second")},
+		{name: "get", want: 2, run: func(ctx context.Context) error {
+			body, _, err := svc.GetObject(ctx, "images", "k")
+			if err != nil {
+				return err
+			}
+			return body.Close()
+		}},
+		{name: "head", want: 2, run: func(ctx context.Context) error {
+			_, err := svc.HeadObject(ctx, "images", "k")
+			return err
+		}},
+		{name: "delete", want: 12, run: func(ctx context.Context) error { return svc.DeleteObject(ctx, "images", "k") }},
+	} {
+		ctx, counter := store.WithStatementCounter(t.Context())
+		if err := tt.run(ctx); err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		if got := counter.Statements(); got != tt.want {
+			t.Errorf("%s: %d statements, want %d", tt.name, got, tt.want)
+		}
+	}
+}
+
 func TestDueCleanupsAreClaimedAndCompletedInBatches(t *testing.T) {
 	svc, dataDir := newBlobTestService(t, nil)
 	for _, key := range []string{"a", "b", "c", "d", "e"} {

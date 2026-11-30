@@ -33,9 +33,15 @@ ON CONFLICT(dedupe_key) DO UPDATE SET
 	return err
 }
 
-func (s *Store) ResolveAlert(ctx context.Context, dedupeKey string) error {
+const resolveAlertQuery = `UPDATE alerts SET status = ?, resolved_at = ?, updated_at = ? WHERE dedupe_key = ? AND status <> ?`
+
+func resolveAlertArgs(dedupeKey string) []any {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.exec(ctx, `UPDATE alerts SET status = ?, resolved_at = ?, updated_at = ? WHERE dedupe_key = ? AND status <> ?`, domain.AlertStatusResolved, now, now, dedupeKey, domain.AlertStatusResolved)
+	return []any{domain.AlertStatusResolved, now, now, dedupeKey, domain.AlertStatusResolved}
+}
+
+func (s *Store) ResolveAlert(ctx context.Context, dedupeKey string) error {
+	_, err := s.exec(ctx, resolveAlertQuery, resolveAlertArgs(dedupeKey)...)
 	return err
 }
 

@@ -134,7 +134,7 @@ The optional embedded admin can be disabled completely. When enabled, it provide
 - safe object deletion requiring the exact confirmation phrase `Delete permanently`
 - provider health checks
 - configured/remote quota, in-flight reservations and monthly allowance visibility
-- alerts for near/exhausted quota, rejected credentials, degraded providers and exhausted replica retries
+- alerts for near/exhausted quota, rejected credentials, degraded providers and persistently failing replicas
 - usage by provider and bucket
 - migration jobs by bucket/prefix with progress history
 - audit log for destructive admin operations
@@ -905,9 +905,23 @@ buckets:
 
 Replicas belong to one object generation: copies of replaced or deleted content are discarded, and failover only reads replicas of the current generation. When an object is uploaded, BucketMux writes the primary object according to placement rules and enqueues replica jobs for the selected providers. Background workers claim pending replicas, copy the object to the target providers, verify size and SHA-256 (downloading the replica when the provider does not return checksum metadata), and update replica status in the object index.
 
-This keeps uploads fast. Database claims ensure that one replica job is owned by one worker at a time; transient failures use exponential backoff, exhausted retries raise a durable alert, and interrupted `running` jobs are returned to the queue after the stale-work timeout.
+This keeps uploads fast. Database claims ensure that one replica job is owned by one worker at a time, and interrupted `running` jobs are returned to the queue after the stale-work timeout. A restore from the trash enqueues the bucket's targets like any other write.
 
-GET and HEAD first use the indexed primary provider. If that provider is unavailable, BucketMux tries completed, enabled replicas and returns the provider actually used in `X-S3LS-Provider-Account`.
+Replica retries have no limit: attempt `n` is retried after `min(2^n seconds, 1 hour)`, and after 24 hours of failure every 6 hours. A failing copy stays `pending` until it succeeds or its generation is replaced or deleted. **An object that a target rejects permanently (a denied prefix, an unsupported size) keeps being retried: each attempt can read the whole object from its source and upload it again, which costs requests, bandwidth and possibly egress fees.** To stop it, delete the object or fix the target; removing the target from the bucket and overwriting the object also drops the copy. Only a copy whose target provider was deleted is marked `failed` for good. Removing a target from `replication_provider_ids` does not cancel copies already queued; they apply to new writes only.
+
+A replica that keeps failing raises one durable `replica.failed` alert per object and target: a warning from the fifth attempt and critical after 24 hours of failure. It is resolved when the failing copy succeeds or disappears (the object is deleted, overwritten, or its primary moves to that target). The new copy of an overwritten object starts counting again.
+
+A failed replica upload pauses its target for other writes only when the failure concerns the whole provider. For refused credentials and server or transport errors, BucketMux runs the provider health test first and pauses only if it does not report healthy. Throttling and quota refusals, which that test cannot see, pause the target only during the first four attempts of a copy. A target whose health test passes while every upload fails is therefore not paused by replication; failed primary writes still pause it.
+
+Copies for a target that is disabled or paused are not attempted: they keep their attempt count, raise no replica alert and are postponed together, for 6 hours when the target is disabled, and otherwise until the pause ends but at most 15 minutes. Saving the provider through the admin API with a passing health test, or enabling it in the configuration at startup, makes them due at once. A pause that ends in another way (for example quota reconciliation) is noticed within 15 minutes.
+
+Copies that were never attempted are claimed before retries, so a failing backlog does not delay new writes; every fourth claim takes the longest due copy of any kind, so retries are not starved either.
+
+On the first start after upgrading from a release that gave up after five attempts, the `failed` replicas of current content whose target provider still exists become `pending` again, once, and replica alerts without a failing copy are resolved. **Stop every instance of the old release before starting the new one:** an old instance still running gives up on copies again, and the upgrade does not run twice.
+
+GET and HEAD first use the indexed primary provider. If it fails, BucketMux tries completed, enabled replicas and returns the provider actually used in `X-S3LS-Provider-Account`. A provider counts as failing while a pause after a failed write runs, or after a failed health test until one passes; an exhausted quota does not count, as it only refuses writes. A failing primary is tried after the healthy replicas, and replicas on failing providers are tried after everything else. A primary without a usable replica is still tried.
+
+A read of a specific version fails over only when that version is the current object, and only to replicas of the current generation that record the same checksum. Replicas of older versions are not kept, so other versions are read from their own provider only.
 
 ---
 
@@ -1555,6 +1569,9 @@ supported.
   store. Providers that an earlier release marked as having refused credentials
   stay excluded until a provider health test succeeds.
 - **Permissions.** See [Scoped credential permissions](#scoped-credential-permissions).
+- **Replicas.** Copies an earlier release gave up on are retried again, once.
+  Stop every old instance first: one still running gives up on them again. New
+  replica indexes are created at startup. See [Replication](#replication).
 - **ETags.** New writes get S3 (MD5) ETags. Existing objects keep the ETag they
   were stored with (a SHA-256 digest for the local provider), also after a
   migration or repair, so cached ETags and `If-Match` keep working. Tools that

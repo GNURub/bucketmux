@@ -311,13 +311,16 @@ type ObjectReplica struct {
 	ChecksumSHA256    string
 	Status            string
 	// Generation is the object generation this replica is a copy of.
-	Generation    string
-	Error         string
-	Attempts      int
+	Generation string
+	Error      string
+	Attempts   int
+	// MaxAttempts is kept for older rows; replication retries have no limit.
 	MaxAttempts   int
 	NextAttemptAt time.Time
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	// FailedSince is when the copy first failed. Zero means it never did.
+	FailedSince time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 type ProviderReservation struct {
