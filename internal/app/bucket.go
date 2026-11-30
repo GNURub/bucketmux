@@ -24,7 +24,17 @@ var ErrNoSuchBucket = errors.New("bucket does not exist")
 // saving them only updates: a bucket deleted meanwhile is never recreated.
 // Others create the bucket when it does not exist. With an update time, the save
 // also fails with store.ErrBucketChanged when the bucket changed since then.
+//
+// A nil placement keeps the stored one; SetBucketPlacement removes it. See
+// domain.ResolvePlacement for how the replication targets follow it.
 func (s *Service) SaveBucket(ctx context.Context, bucket domain.Bucket) error {
+	_, err := s.SaveAndResolveBucket(ctx, bucket)
+	return err
+}
+
+// SaveAndResolveBucket is SaveBucket returning the settings as they were saved,
+// with the times of bucket.
+func (s *Service) SaveAndResolveBucket(ctx context.Context, bucket domain.Bucket) (domain.Bucket, error) {
 	s.bucketMu.Lock()
 	defer s.bucketMu.Unlock()
 	return s.saveBucketLocked(ctx, bucket)
@@ -114,41 +124,61 @@ func validatePeriods(bucket domain.Bucket) error {
 	return nil
 }
 
-// saveBucketLocked is SaveBucket for callers that hold bucketMu.
-func (s *Service) saveBucketLocked(ctx context.Context, bucket domain.Bucket) error {
+// saveBucketLocked is SaveAndResolveBucket for callers that hold bucketMu.
+func (s *Service) saveBucketLocked(ctx context.Context, bucket domain.Bucket) (domain.Bucket, error) {
+	var none domain.Bucket
 	if err := validateBucket(bucket); err != nil {
-		return err
+		return none, err
 	}
 	for attempt := 1; ; attempt++ {
 		existing, err := s.Store.GetBucket(ctx, bucket.Name)
 		missing := errors.Is(err, store.ErrNotFound)
 		if err != nil && !missing {
-			return err
+			return none, err
 		}
 		// Only a record without timestamps may create a bucket; a read one must not resurrect it.
 		wasRead := !bucket.CreatedAt.IsZero() || !bucket.UpdatedAt.IsZero()
 		if missing && wasRead {
-			return fmt.Errorf("%w: %s", store.ErrNoSuchBucket, bucket.Name)
+			return none, fmt.Errorf("%w: %s", store.ErrNoSuchBucket, bucket.Name)
 		}
 		if !bucket.UpdatedAt.IsZero() && !bucket.UpdatedAt.Equal(existing.UpdatedAt) {
-			return fmt.Errorf("%w: %s", store.ErrBucketChanged, bucket.Name)
+			return none, fmt.Errorf("%w: %s", store.ErrBucketChanged, bucket.Name)
 		}
 		if err := validateLifecycleRules(bucket.LifecycleRules, existing.LifecycleRules); err != nil {
-			return err
+			return none, err
 		}
 		if existing.ObjectLockEnabled && !bucket.ObjectLockEnabled {
-			return fmt.Errorf("%w: object lock cannot be disabled once enabled", ErrInvalidBucketState)
+			return none, fmt.Errorf("%w: object lock cannot be disabled once enabled", ErrInvalidBucketState)
 		}
-		write := s.Store.UpdateBucket
+		resolved, err := s.resolveBucketPlacement(ctx, existing, bucket)
+		if err != nil {
+			return none, err
+		}
+		if resolved.ReplicationProviderIDs == nil {
+			resolved.ReplicationProviderIDs = []string{}
+		}
+		if s.onBucketRead != nil {
+			s.onBucketRead()
+		}
+		write, record := s.Store.UpdateBucket, resolved
 		if missing {
 			write = s.Store.CreateBucket
+		} else {
+			// The placement and targets were resolved against existing, so the
+			// update only applies to it.
+			record.UpdatedAt = existing.UpdatedAt
 		}
-		// Another instance may create, delete or lock the bucket in between.
-		if written, err := write(ctx, bucket); err != nil || written {
-			return err
+		// Another instance may create, delete, lock or change the bucket in
+		// between.
+		written, err := write(ctx, record)
+		if err != nil {
+			return none, err
+		}
+		if written {
+			return resolved, nil
 		}
 		if attempt >= maxCommitAttempts {
-			return fmt.Errorf("%w: bucket %q kept changing", ErrInvalidBucketState, bucket.Name)
+			return none, fmt.Errorf("%w: bucket %q kept changing", ErrInvalidBucketState, bucket.Name)
 		}
 	}
 }
@@ -160,6 +190,10 @@ func (s *Service) CreateBucket(ctx context.Context, bucket domain.Bucket) (bool,
 		return false, err
 	}
 	if err := validateLifecycleRules(bucket.LifecycleRules, nil); err != nil {
+		return false, err
+	}
+	bucket, err := s.resolveBucketPlacement(ctx, domain.Bucket{}, bucket)
+	if err != nil {
 		return false, err
 	}
 	return s.Store.CreateBucket(ctx, bucket)

@@ -33,6 +33,8 @@
 - Upserts use `ON CONFLICT ... DO UPDATE` patterns that must remain Turso/Postgres compatible.
 - Timestamps are stored as RFC3339Nano strings.
 - Byte, size and quota columns are `BIGINT`; list new ones in `byteColumns` for the PostgreSQL upgrade. Cast bare parameters compared with integer literals (`CAST(? AS BIGINT) <= 0`), or PostgreSQL infers `int4`.
+- `Relocation.ReplicaTargets` (move and repair under a bucket placement) inserts only missing replica rows, in the relocation transaction; it never resets an existing one.
+- `ObjectChange.Placement` and `Relocation.Placement` fail a commit with `ErrPlacementChanged`; for `ObjectChange` the bucket check reads it, at no extra statement. `DeleteProvider` refuses a provider that any placement names.
 - `objects.generation` and `object_replicas.generation` are empty on rows from older releases, so the compare-and-swap also matches location and ETag.
 - Booleans are stored as integer `0/1` via `boolToInt`.
 - JSON/array/map fields are TEXT columns ending in `_json`.

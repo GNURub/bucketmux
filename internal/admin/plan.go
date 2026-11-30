@@ -67,7 +67,11 @@ func (h *Handler) declarativeLosses(r *http.Request, request declarativeConfig) 
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		}
-		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
+		normalizeBucketTargets(&bucket)
+		// What apply would store: an omitted placement is kept.
+		if bucket, err = domain.ResolvePlacement(current, bucket); err != nil {
+			return nil, err
+		}
 		// The store defaults an omitted trash retention.
 		if bucket.TrashRetentionDays <= 0 {
 			bucket.TrashRetentionDays = domain.DefaultTrashRetentionDays

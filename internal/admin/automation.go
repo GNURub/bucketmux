@@ -41,8 +41,7 @@ func (h *Handler) applyDeclarativeConfig(w http.ResponseWriter, r *http.Request)
 			writeProblem(w, http.StatusBadRequest, "invalid-bucket", "every bucket requires name")
 			return
 		}
-		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
-		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
+		normalizeBucketTargets(&bucket)
 		bucket.CreatedAt, bucket.UpdatedAt = time.Time{}, time.Time{}
 		if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
 			writeProblem(w, http.StatusBadRequest, "bucket-apply-failed", err.Error())
@@ -93,6 +92,7 @@ func (h *Handler) openapi(w http.ResponseWriter, r *http.Request) {
 		"/admin/api/buckets/{name}":                  {"delete"},
 		"/admin/api/buckets/{name}/lifecycle":        {"get", "put"},
 		"/admin/api/buckets/{name}/notifications":    {"get", "put", "delete"},
+		"/admin/api/buckets/{name}/placement":        {"get", "put", "delete"},
 		"/admin/api/object-tags":                     {"get", "put", "delete"},
 		"/admin/api/declarative/plan":                {"post"},
 		"/admin/api/hooks":                           {"get", "post"},

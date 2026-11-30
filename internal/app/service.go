@@ -45,6 +45,9 @@ type Service struct {
 	// spill over to another provider. It is cleared when a batch of this process
 	// ends.
 	cleanupStalled sync.Map
+	// sharedStorageAlerted holds when writes last raised the alert of a replica
+	// target.
+	sharedStorageAlerted sync.Map
 	// background tracks the cleanup runs started on behalf of requests. Close
 	// cancels closing and waits for them.
 	backgroundMu sync.Mutex
@@ -70,6 +73,12 @@ type Service struct {
 	// bytes are pending (waiting false) and again before it starts to wait for
 	// them, to interleave cleanups with it.
 	onReclaimBaseline func(waiting bool)
+	// onBucketRead, set only by tests, runs between reading a bucket to save it
+	// and writing it.
+	onBucketRead func()
+	// beforeContentCommit, set only by tests, runs between deciding the copies of
+	// content and the index commit that makes it current or moves it.
+	beforeContentCommit func()
 	// afterObjectChange, set only by tests, runs after an index change
 	// committed, to interleave work with multi-step operations.
 	afterObjectChange func(store.ObjectChange)
@@ -210,71 +219,169 @@ func (s *Service) Close() error {
 	return s.Store.Close()
 }
 
+// Bootstrap applies the configured providers and buckets. Providers come first:
+// bucket placements are validated against them.
 func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
+	if err := s.bootstrapProviders(ctx, cfg); err != nil {
+		return err
+	}
 	for _, b := range cfg.Buckets {
 		if b.Name == "" {
 			continue
 		}
-		bucket, err := s.Store.GetBucket(ctx, b.Name)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return fmt.Errorf("load bucket %s: %w", b.Name, err)
-		}
-		if errors.Is(err, store.ErrNotFound) {
-			bucket = domain.Bucket{Name: b.Name}
-		}
-		persistedLock := bucket.ObjectLockEnabled
-		// Targets the file does not mention keep what the admin API set; an
-		// explicit empty list clears them.
-		if b.ReplicationProviderIDs != nil {
-			bucket.ReplicationProviderIDs = normalizeProviderIDs(b.ReplicationProviderIDs)
-			bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
-		}
-		bucket.ReplicationEnabled = bucket.ReplicationEnabled || b.ReplicationEnabled
-		if b.VersioningEnabled != nil {
-			bucket.VersioningEnabled = *b.VersioningEnabled
-		}
-		if b.TrashEnabled != nil {
-			bucket.TrashEnabled = *b.TrashEnabled
-		}
-		if b.TrashRetentionDays != nil {
-			bucket.TrashRetentionDays = *b.TrashRetentionDays
-		}
-		if b.ObjectLockEnabled != nil {
-			bucket.ObjectLockEnabled = *b.ObjectLockEnabled
-		}
-		if b.DefaultRetentionMode != nil {
-			bucket.DefaultRetentionMode = strings.ToUpper(*b.DefaultRetentionMode)
-		}
-		if b.DefaultRetentionDays != nil {
-			bucket.DefaultRetentionDays = *b.DefaultRetentionDays
-		}
-		// Object lock is never disabled and always implies versioning. Resolve
-		// contradictions in that direction instead of refusing to start.
-		if persistedLock && !bucket.ObjectLockEnabled {
-			log.Printf("bootstrap bucket %s: keeping object lock enabled; it cannot be disabled", b.Name)
-			bucket.ObjectLockEnabled = true
-		}
-		if bucket.ObjectLockEnabled && !bucket.VersioningEnabled {
-			log.Printf("bootstrap bucket %s: enabling versioning because object lock requires it", b.Name)
-			bucket.VersioningEnabled = true
-		}
-		// Only values this configuration sets are refused. Bad values already
-		// stored make uploads fail instead of stopping the service.
-		if b.DefaultRetentionMode != nil || b.DefaultRetentionDays != nil {
-			if err := domain.ValidateDefaultRetention(bucket.DefaultRetentionMode, bucket.DefaultRetentionDays); err != nil {
-				return fmt.Errorf("bootstrap bucket %s: %w", b.Name, err)
-			}
-		}
-		if b.LifecycleRules != nil {
-			bucket.LifecycleRules = make([]domain.LifecycleRule, 0, len(b.LifecycleRules))
-			for _, rule := range b.LifecycleRules {
-				bucket.LifecycleRules = append(bucket.LifecycleRules, domain.LifecycleRule{ID: rule.ID, Prefix: rule.Prefix, ExpireAfterDays: rule.ExpireAfterDays, PurgeTrashAfterDays: rule.PurgeTrashAfterDays, Enabled: rule.Enabled})
-			}
-		}
-		if err := s.Store.UpsertBucket(ctx, bucket); err != nil {
+		if err := s.bootstrapBucket(ctx, b); err != nil {
 			return fmt.Errorf("bootstrap bucket %s: %w", b.Name, err)
 		}
 	}
+	return nil
+}
+
+// bootstrapBucket applies a configured bucket over the stored one. The write is
+// conditional on what was read, so that it cannot bring back settings that
+// another instance changed or removed meanwhile.
+func (s *Service) bootstrapBucket(ctx context.Context, b config.BucketConfig) error {
+	for attempt := 1; ; attempt++ {
+		bucket, err := s.Store.GetBucket(ctx, b.Name)
+		missing := errors.Is(err, store.ErrNotFound)
+		if err != nil && !missing {
+			return fmt.Errorf("load: %w", err)
+		}
+		if missing {
+			bucket = domain.Bucket{Name: b.Name}
+		}
+		if err := s.applyBucketConfig(ctx, &bucket, b); err != nil {
+			return err
+		}
+		if s.onBucketRead != nil {
+			s.onBucketRead()
+		}
+		write := s.Store.UpdateBucket
+		if missing {
+			write = s.Store.CreateBucket
+		}
+		written, err := write(ctx, bucket)
+		if err != nil || written {
+			return err
+		}
+		if attempt >= maxCommitAttempts {
+			return fmt.Errorf("%w: the bucket kept changing", store.ErrBucketChanged)
+		}
+	}
+}
+
+// applyBucketConfig sets on bucket what the configuration mentions.
+func (s *Service) applyBucketConfig(ctx context.Context, bucket *domain.Bucket, b config.BucketConfig) error {
+	persistedLock := bucket.ObjectLockEnabled
+	if err := s.bootstrapReplication(ctx, bucket, b); err != nil {
+		return err
+	}
+	if b.VersioningEnabled != nil {
+		bucket.VersioningEnabled = *b.VersioningEnabled
+	}
+	if b.TrashEnabled != nil {
+		bucket.TrashEnabled = *b.TrashEnabled
+	}
+	if b.TrashRetentionDays != nil {
+		bucket.TrashRetentionDays = *b.TrashRetentionDays
+	}
+	if b.ObjectLockEnabled != nil {
+		bucket.ObjectLockEnabled = *b.ObjectLockEnabled
+	}
+	if b.DefaultRetentionMode != nil {
+		bucket.DefaultRetentionMode = strings.ToUpper(*b.DefaultRetentionMode)
+	}
+	if b.DefaultRetentionDays != nil {
+		bucket.DefaultRetentionDays = *b.DefaultRetentionDays
+	}
+	// Object lock is never disabled and always implies versioning. Resolve
+	// contradictions in that direction instead of refusing to start.
+	if persistedLock && !bucket.ObjectLockEnabled {
+		log.Printf("bootstrap bucket %s: keeping object lock enabled; it cannot be disabled", b.Name)
+		bucket.ObjectLockEnabled = true
+	}
+	if bucket.ObjectLockEnabled && !bucket.VersioningEnabled {
+		log.Printf("bootstrap bucket %s: enabling versioning because object lock requires it", b.Name)
+		bucket.VersioningEnabled = true
+	}
+	// Only values this configuration sets are refused. Bad values already
+	// stored make uploads fail instead of stopping the service.
+	if b.DefaultRetentionMode != nil || b.DefaultRetentionDays != nil {
+		if err := domain.ValidateDefaultRetention(bucket.DefaultRetentionMode, bucket.DefaultRetentionDays); err != nil {
+			return err
+		}
+	}
+	if b.LifecycleRules != nil {
+		bucket.LifecycleRules = make([]domain.LifecycleRule, 0, len(b.LifecycleRules))
+		for _, rule := range b.LifecycleRules {
+			bucket.LifecycleRules = append(bucket.LifecycleRules, domain.LifecycleRule{ID: rule.ID, Prefix: rule.Prefix, ExpireAfterDays: rule.ExpireAfterDays, PurgeTrashAfterDays: rule.PurgeTrashAfterDays, Enabled: rule.Enabled})
+		}
+	}
+	return nil
+}
+
+// bootstrapReplication applies the replication settings of a configured bucket:
+// its placement, or the legacy targets.
+func (s *Service) bootstrapReplication(ctx context.Context, bucket *domain.Bucket, b config.BucketConfig) error {
+	if b.Placement != nil {
+		placement := b.Placement.Domain()
+		if len(b.ReplicationProviderIDs) > 0 {
+			return fmt.Errorf("placement: set replication_provider_ids or placement, not both")
+		}
+		// Only a placement that the file introduces or changes can stop the
+		// startup. An unchanged one was valid when it was stored, and what
+		// providers did since must leave the admin API up to fix it.
+		unchanged := placement.Equal(bucket.Placement)
+		if !unchanged {
+			if err := s.validatePlacement(ctx, placement); err != nil {
+				return fmt.Errorf("placement: %w", err)
+			}
+		}
+		accounts, err := s.placementAccounts(ctx)
+		if err != nil {
+			return err
+		}
+		if unchanged {
+			problems := domain.CheckPlacementProviders(placement, accounts, s.Config.Server.DataDir, true)
+			if err := placement.Validate(); err != nil {
+				problems = append(problems, err.Error())
+			}
+			for _, problem := range problems {
+				log.Printf("WARNING: bootstrap bucket %s: the stored placement is no longer valid: %s; fix the provider accounts or the placement", b.Name, problem)
+			}
+		}
+		targets := placement.ReplicaProviders()
+		replaced := domain.Bucket{Placement: bucket.Placement, ReplicationProviderIDs: bucket.ReplicationProviderIDs}
+		if losses := domain.ProtectionLosses(replaced, domain.Bucket{Placement: placement, ReplicationProviderIDs: targets}); len(losses) > 0 {
+			what := "replication targets"
+			if bucket.Placement != nil {
+				what = "placement"
+			}
+			log.Printf("WARNING: bootstrap bucket %s: the configuration file replaces the stored %s and is authoritative, also over changes made through the admin API or CLI; update the file to keep them. Lost: %s", b.Name, what, strings.Join(losses, "; "))
+		}
+		bucket.Placement, bucket.ReplicationProviderIDs, bucket.ReplicationEnabled = placement, targets, len(targets) > 0
+		for _, warning := range domain.PlacementWarnings(placement, accounts, s.Config.Server.DataDir) {
+			log.Printf("bootstrap bucket %s: placement: %s", b.Name, warning)
+		}
+		return nil
+	}
+	if bucket.Placement != nil {
+		// The file never removes or contradicts a stored placement.
+		if b.ReplicationProviderIDs != nil && !sameElements(normalizeProviderIDs(b.ReplicationProviderIDs), bucket.ReplicationProviderIDs) {
+			log.Printf("bootstrap bucket %s: replication_provider_ids is ignored: the stored placement determines the replication targets; remove it through the admin API first", b.Name)
+		}
+		return nil
+	}
+	// Targets the file does not mention keep what the admin API set; an
+	// explicit empty list clears them.
+	if b.ReplicationProviderIDs != nil {
+		bucket.ReplicationProviderIDs = normalizeProviderIDs(b.ReplicationProviderIDs)
+		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
+	}
+	bucket.ReplicationEnabled = bucket.ReplicationEnabled || b.ReplicationEnabled
+	return nil
+}
+
+func (s *Service) bootstrapProviders(ctx context.Context, cfg config.Config) error {
 	for _, p := range cfg.Providers {
 		enabled := true
 		if p.Enabled != nil {
@@ -319,6 +426,7 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 		}
 		if exists && !stored.Enabled && enabled {
 			s.wakeReplicas(ctx, p.ID)
+			s.resolvePlacementTargetAlerts(ctx, p.ID)
 		}
 	}
 	return nil
@@ -403,13 +511,15 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	var passedOver []placementAttempt
 	// One bound covers everything this write waits for pending cleanups.
 	waited := &reclaimBudget{}
+	// A placement restricts every choice of this write to its shards.
+	router := s.Router.For(bucket.Placement)
 	for {
-		chosen, short, err := s.Router.ChooseWithShortfall(ctx, input, excluded)
+		chosen, short, err := router.ChooseWithShortfall(ctx, input, excluded)
 		var next placementAttempt
 		switch {
 		case err == nil && !reclaimed && len(short) > 0:
 			reclaimed = true
-			if err := s.reclaimCapacity(ctx, waited, reclaimBeforeSpillOver, short, s.routerChooses(ctx, input, excluded, short)); err != nil {
+			if err := s.reclaimCapacity(ctx, waited, reclaimBeforeSpillOver, short, routerChooses(ctx, router, input, excluded, short)); err != nil {
 				return domain.ObjectRecord{}, err
 			}
 			continue
@@ -420,7 +530,7 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			mode := reclaimOrRefuse
 			// The intent is durable together with the reservation.
 			reserved, reserveErr := s.reserveCapacity(ctx, waited, func() reclaimMode {
-				mode = s.reclaimModeFor(ctx, input, chosen, excluded)
+				mode = reclaimModeFor(ctx, router, input, chosen, excluded)
 				return mode
 			}, next.reservation, next.marginBytes(), next.monthlyLimitBytes(), &next.intent)
 			if reserveErr != nil {
@@ -442,7 +552,7 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			if len(alsoShort) > 0 {
 				reclaimed, shortAwaited = true, true
 			}
-			won, reserveErr := s.reclaimPassedOver(ctx, waited, passedOver, alsoShort, s.routerChooses(ctx, input, excluded, alsoShort))
+			won, reserveErr := s.reclaimPassedOver(ctx, waited, passedOver, alsoShort, routerChooses(ctx, router, input, excluded, alsoShort))
 			if reserveErr != nil {
 				return domain.ObjectRecord{}, fmt.Errorf("reserve provider capacity: %w", reserveErr)
 			}
@@ -489,7 +599,7 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	if stored.ChecksumSHA256 == "" {
 		stored.ChecksumSHA256 = input.ChecksumSHA256
 	}
-	targets := replicaTargets(bucket, primary.ID)
+	targets, sharedTargets := s.copyTargets(bucket, primary.ID, router.Accounts())
 	replicaStatus := "none"
 	if len(targets) > 0 {
 		replicaStatus = "pending"
@@ -526,8 +636,10 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	if bucket.VersioningEnabled {
 		obj.VersionID = randomIdentifier("v-", 12)
 	}
+	// replaced: the placement changed during the upload.
+	replaced := false
 	for attempt := 1; ; attempt++ {
-		change := store.ObjectChange{Bucket: obj.Bucket, Key: obj.Key, Next: &obj, ReplicaTargets: targets, IntentID: intent.ID, Reservation: &store.ReservationCommit{ID: reservationID, Bytes: stored.Size}, RemoveVersion: replacedNull}
+		change := store.ObjectChange{Bucket: obj.Bucket, Key: obj.Key, Next: &obj, ReplicaTargets: targets, Placement: &store.PlacementGuard{Expected: bucket.Placement}, IntentID: intent.ID, Reservation: &store.ReservationCommit{ID: reservationID, Bytes: stored.Size}, RemoveVersion: replacedNull}
 		if !isNewObject {
 			current := existing
 			change.Current = &current
@@ -550,6 +662,24 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 			indexed = true
 			break
 		}
+		// The accepted upload is kept where it is, with the copies the current
+		// placement asks of that primary.
+		if errors.Is(err, store.ErrPlacementChanged) && attempt < maxCommitAttempts {
+			if bucket, err = s.latestReplication(ctx, bucket); err != nil {
+				return domain.ObjectRecord{}, err
+			}
+			var accounts []domain.ProviderAccount
+			if accounts, err = s.Store.ListProviders(ctx, false); err != nil {
+				return domain.ObjectRecord{}, err
+			}
+			targets, sharedTargets = s.copyTargets(bucket, primary.ID, accounts)
+			obj.ReplicaStatus = "none"
+			if len(targets) > 0 {
+				obj.ReplicaStatus = "pending"
+			}
+			replaced = true
+			continue
+		}
 		// A replaced "null" version that disappeared is also a lost race.
 		lostRace := errors.Is(err, store.ErrGenerationConflict) || replacedNull != nil && errors.Is(err, store.ErrNotFound)
 		if !lostRace || attempt >= maxCommitAttempts {
@@ -569,6 +699,10 @@ func (s *Service) PutObject(ctx context.Context, input domain.PutObjectInput, bo
 	}
 	if len(targets) > 0 {
 		signalWorker(s.replicationWake)
+	}
+	s.alertSharedStorage(ctx, obj.Bucket, primary.ID, sharedTargets)
+	if replaced {
+		s.alertOffShardCommit(ctx, bucket, obj.Key, primary.ID)
 	}
 	s.dispatchObjectHook(ctx, domain.HookEventObjectCreated, obj)
 	if s.Config.WASMPlugins.Enabled && !input.SkipWASMPipelines {
@@ -924,8 +1058,9 @@ func (s *Service) UpsertProviderFromAdmin(ctx context.Context, account domain.Pr
 	return nil
 }
 
-// DeleteProvider removes a provider that nothing needs any more. Its due
-// cleanups run first, so that a provider that was just emptied can go.
+// DeleteProvider removes a provider that nothing needs any more and no bucket
+// placement names. Its due cleanups run first, so that a provider that was just
+// emptied can go.
 func (s *Service) DeleteProvider(ctx context.Context, id string) error {
 	drain, cancel := context.WithTimeout(ctx, blobCleanupTimeout)
 	defer cancel()
@@ -933,6 +1068,10 @@ func (s *Service) DeleteProvider(ctx context.Context, id string) error {
 		// Failed cleanups stay pending, which the check below reports.
 		s.recordWorkerFailure(blobCleanupWorkerName, err)
 	}
+	// No placement of this instance may be saved between the check that none
+	// names the provider and the delete.
+	s.bucketMu.Lock()
+	defer s.bucketMu.Unlock()
 	return s.Store.DeleteProvider(ctx, id)
 }
 

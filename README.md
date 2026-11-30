@@ -106,6 +106,8 @@ On upload, BucketMux:
 
 Reads are transparent because BucketMux knows where every object landed.
 
+A bucket with a [placement](#bucket-placement) limits steps 1 to 4 to its shards.
+
 ### Sandboxed WASM processing
 
 Object-created events can enqueue durable `bucketmux.wasm.v1` pipelines for transforms, derived files, metadata extraction, classification, typed embeddings (including one vector per detected face), and Lambda-like declarative bucket operations. Guests can request scoped metadata/tag patches, copies, and protected deletes through explicit deny-by-default capability policies; they never receive provider credentials or direct network access. Go 1.27, TinyGo, Rust, and Bun 1.4/AssemblyScript guests run asynchronously with WASI filesystem isolation, import allowlisting, memory/time/stdio/output limits, atomic multi-instance claims, heartbeats, retries, generation deduplication, alerts, audit events, and normal BucketMux placement for every derived or copied object. Embeddings are atomically persisted with model provenance and overwrite invalidation. Turso performs native exact vector search for single-instance deployments; production Postgres deployments can require pgvector 0.8+ and receive transactionally synchronized native vectors, migration backfill, partial HNSW indexes per model profile, iterative scans, and cross-instance index coordination. See [the ABI and security guide](docs/wasm-plugins.md) and examples under `examples/wasm`.
@@ -923,6 +925,76 @@ GET and HEAD first use the indexed primary provider. If it fails, BucketMux trie
 
 A read of a specific version fails over only when that version is the current object, and only to replicas of the current generation that record the same checksum. Replicas of older versions are not kept, so other versions are read from their own provider only.
 
+### Bucket placement
+
+A placement says which providers take the **primaries** of a bucket (the shards) and where the objects of each shard are copied:
+
+```yaml
+buckets:
+  - name: "images"
+    placement:
+      strategy: rendezvous            # rendezvous (default) | priority
+      shards:
+        - provider: r2-a
+          weight: 1                   # 1 to 1000; omitted means 1
+        - provider: s3-a
+          weight: 1
+      replicas:
+        - to: [r2-b, s3-b]            # every object on r2-b and s3-b: three copies
+```
+
+Pairing each shard with its own copy target keeps two copies instead:
+
+```yaml
+      replicas:
+        - {from: [r2-a], to: [r2-b]}
+        - {from: [s3-a], to: [s3-b]}
+```
+
+A rule without `from` covers all shards, so its targets may not be shards. Rules are never chained. A placement and `replication_provider_ids` are exclusive: while a placement is set, that field mirrors the union of all `to` lists. Set it in the configuration file, with `bucketmux admin buckets placement set`, or through `/admin/api/buckets/{name}/placement`; only the last two remove it.
+
+**Choosing the primary.** Writes (uploads, multipart completion, copies, POST forms, admin uploads and plugin outputs) never place a primary outside the shards.
+
+- `rendezvous` uses weighted rendezvous hashing of the bucket and key with SHA-256. Every instance computes the same shard for a key, new keys spread in proportion to the weights, and adding a shard moves only the keys that now rank first on it. Provider priority and cost are ignored. This algorithm will not change between releases.
+- `priority` orders the shards by provider priority, cost and free capacity, as without a placement. Weights are ignored.
+
+A shard that is disabled, paused or unavailable, has the staging role, has no room (capacity, `min_free_bytes`, quota margin or monthly quota) or refuses the object size is skipped: `rendezvous` takes the next shard in the ranking of that key. A failed upload fails over to another shard the same way. When no shard can take a write, it fails with `507 InsufficientStorage`, even if other providers have room. Space still held by pending deletes is waited for only when no other shard can take the write (`rendezvous`), or briefly before using a lower priority shard (`priority`).
+
+**Copies.** A write is accepted as soon as its primary is stored, **also while copy targets are disabled, down or full**; the replication worker copies later as described above, so for a while an object has fewer copies than the placement asks for. A disabled target of a placement raises a `placement.replica_target` alert, and copies that keep failing raise `replica.failed`.
+
+**Accounts are checked again** when a copy is queued and when it is made. A copy that must not be made stays `pending` (so the object shows that it is missing), raises `replica.failed`, is retried at growing intervals of at least 15 minutes without reading or writing anything, and is made once the accounts are fixed:
+
+- a target edited to be the same storage as the primary, which also raises a critical `placement.replica_target` alert;
+- two targets edited to share one storage: only one of them holds the copy (the first by provider ID that takes writes, or the one that already has it), and the other raises the same alert;
+- a target given the staging role.
+
+The copy to a deleted target is marked `failed`. A healthy provider test or save resolves a shared storage alert only once no primary of a placed bucket still finds that target sharing storage. Saving the fixed account wakes its own pending copies; after fixing a different account (the primary or the other target), they are made at their next retry, or sooner when the target is saved or tested.
+
+- **Only the current version of an object has copies.** Noncurrent versions and trash entries keep their primary only. Restoring one queues the copies again.
+- An object whose primary is not a shard (written before the placement, imported or migrated) is copied to the union of all `to` providers except that primary whenever its copies are queued.
+- Reads fail over to a copy as described above. A disabled shard takes no writes but is still read while it answers.
+
+**Changing a placement affects later writes only.**
+
+- Adding, removing or reweighting shards does not move existing objects. An object changes shard only when it is overwritten or moved. Nothing is rebalanced automatically.
+- **There is no replica backfill yet.** Objects written before a rule existed do not get its copies until they are overwritten. Restoring a version or trash entry, moving an object, and repairing a damaged primary also queue the missing copies of that object; repairing a healthy one does not. A copy migration (one per source and target provider) can add copies by hand.
+- **There is no replica prune yet.** Copies that the placement no longer asks for stay, and copies already queued are still made, until the object is overwritten or deleted.
+- Move migrations may only target a shard of the bucket. Copy migrations may target any provider, except for a copy that would land on the primary's own storage or on a staging provider.
+- A repair restores a primary where it is, and says so when that is not a shard.
+- Inventory imports index objects where they already are and queue no copies, as an import can index existing data in bulk. Importing from a provider that is not a shard raises a `placement.off_shard` alert, and importing from a shard whose objects should have copies raises `placement.missing_copies`. Add them with a copy migration to each target, or rewrite the objects. Resolving these alerts is not automatic.
+- A placement that changes while an upload, restore or repair is running is applied when it commits: the copies are those of the placement stored then. An accepted object is never discarded; if its provider stopped being a shard, it stays there with the copies of a primary outside the shards and raises `placement.off_shard`. A move whose target stopped being a shard fails and leaves the object where it was.
+- `placement plan --bucket` marks other providers ineligible, and recommends none under `rendezvous`. Cost advice notes targets that the placement of an affected bucket does not allow.
+
+`buckets placement show` lists the copies of each shard and warns about disabled or missing providers and about copy sets in one failure domain (provider setting `failure_domain`). Every instance must run a release that routes by placement: an older one ignores it when it writes.
+
+**Validation and provider changes.** A new or changed placement is refused when it names a provider that does not exist or has the setting `role: staging`, or when two copies of an object would be on one storage. This includes the first start with such a configuration file: the startup fails, so declare every provider the placement names in the same file, or add it through the admin API before adding the placement.
+
+- Provider accounts can be edited afterwards. Giving the role `staging` to a provider that a placement already names, or editing accounts until they share storage, is accepted: a staging shard takes no primaries, and the copies are handled as above. `buckets placement show` reports the problem.
+- Deleting a provider that a placement names is refused (`409 provider-in-use`, naming the buckets), also after `abandon-cleanups`. Change or remove those placements first. Two instances can still race a placement change against a delete.
+- A restart with an unchanged placement that is no longer valid logs a `WARNING` and starts, so that it can be fixed through the admin API.
+
+**The configuration file is authoritative.** While a bucket has a `placement` in the file, every start applies it, also over a placement set later through the admin API or CLI. The startup logs a `WARNING` that names what is lost; update the file to keep such changes. A bucket without `placement` in the file keeps the stored one.
+
 ---
 
 ## Coordination and metrics
@@ -964,7 +1036,7 @@ Useful endpoints:
 | --- | --- |
 | `GET /admin/api/providers` | List providers. |
 | `POST /admin/api/providers` | Create or update provider. |
-| `DELETE /admin/api/providers/{id}` | Delete provider. |
+| `DELETE /admin/api/providers/{id}` | Delete provider; `409` while it is in use or a bucket placement names it. |
 | `POST /admin/api/providers/{id}/cleanups/abandon` | Give up the pending blob cleanups of an unreachable provider. |
 | `GET /admin/api/buckets` | List buckets. |
 | `POST /admin/api/buckets` | Create or update bucket. |

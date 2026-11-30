@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -154,6 +156,8 @@ func (s *Service) RunInventoryJob(ctx context.Context, id string) error {
 	if err != nil {
 		return s.failInventoryJob(ctx, &job, err)
 	}
+	// Also after a failure: what was imported stays.
+	defer func() { s.reportPlacedImport(context.WithoutCancel(ctx), job) }()
 	seen := map[string]struct{}{}
 	token := ""
 	for {
@@ -226,6 +230,36 @@ func (s *Service) RunInventoryJob(ctx context.Context, id string) error {
 	job.FinishedAt = time.Now().UTC()
 	job.LastError = ""
 	return s.Store.UpdateInventoryJob(ctx, job)
+}
+
+// reportPlacedImport raises an alert when an import indexed objects that do not
+// meet the placement of their bucket: primaries on a provider that is no shard,
+// or primaries without their copies. An import only indexes what exists, often
+// in bulk and without a checksum to verify a copy against, so it queues none.
+func (s *Service) reportPlacedImport(ctx context.Context, job domain.InventoryJob) {
+	if job.ImportedObjects == 0 {
+		return
+	}
+	bucket, err := s.Store.GetBucket(ctx, job.Bucket)
+	if err != nil {
+		s.recordWorkerFailure("inventory", err)
+		return
+	}
+	if bucket.Placement == nil {
+		return
+	}
+	alert := domain.Alert{DedupeKey: offShardAlertKey(job.Bucket, job.ProviderAccountID), Type: domain.AlertTypePlacementOffShard, Severity: domain.AlertSeverityWarning, ProviderAccountID: job.ProviderAccountID, Bucket: job.Bucket}
+	alert.Message = fmt.Sprintf("inventory %s indexed %d object(s) of bucket %q on provider %q, which is not a shard of its placement: they stay there, without copies, until they are moved to a shard or rewritten", job.ID, job.ImportedObjects, job.Bucket, job.ProviderAccountID)
+	if slices.Contains(bucket.Placement.ShardIDs(), job.ProviderAccountID) {
+		targets := bucket.Placement.ReplicaTargets(job.ProviderAccountID)
+		if len(targets) == 0 {
+			return
+		}
+		alert.DedupeKey, alert.Type = "placement-missing-copies:"+job.Bucket+":"+job.ProviderAccountID, domain.AlertTypePlacementMissingCopies
+		alert.Message = fmt.Sprintf("inventory %s indexed %d object(s) of bucket %q on provider %q without the copies that its placement asks for on %s: an import queues none; add them with a copy migration to each target, or rewrite the objects", job.ID, job.ImportedObjects, job.Bucket, job.ProviderAccountID, strings.Join(targets, ", "))
+	}
+	log.Printf("placement: %s", alert.Message)
+	s.raiseAlert(ctx, alert)
 }
 
 // importRemoteObject indexes a listed blob as a new object. It only inserts

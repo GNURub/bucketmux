@@ -57,8 +57,11 @@ type Bucket struct {
 	DefaultRetentionMode   string          `json:"default_retention_mode"`
 	DefaultRetentionDays   int             `json:"default_retention_days"`
 	LifecycleRules         []LifecycleRule `json:"lifecycle_rules,omitempty"`
-	CreatedAt              time.Time       `json:"created_at"`
-	UpdatedAt              time.Time       `json:"updated_at"`
+	// Placement is nil on buckets without one. When set,
+	// ReplicationProviderIDs mirrors every replica target it names.
+	Placement *BucketPlacement `json:"placement,omitempty"`
+	CreatedAt time.Time        `json:"created_at"`
+	UpdatedAt time.Time        `json:"updated_at"`
 }
 
 type LifecycleRule struct {

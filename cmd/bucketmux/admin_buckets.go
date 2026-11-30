@@ -28,6 +28,8 @@ func (c *adminCLI) buckets(ctx context.Context, args []string) error {
 		return c.deleteBucket(ctx, rest)
 	case "lifecycle":
 		return c.bucketLifecycle(ctx, rest)
+	case "placement":
+		return c.bucketPlacement(ctx, rest)
 	case "notifications":
 		return c.bucketNotifications(ctx, rest)
 	default:
@@ -159,6 +161,11 @@ func (c *adminCLI) saveBucket(ctx context.Context, args []string, edit bool) err
 			return errors.New("object lock requires versioning")
 		}
 		current["versioning_enabled"] = true
+	}
+	if changed["replicate-to"] && before.Placement != nil {
+		if err := refuseTargetsAgainstPlacement(before, current); err != nil {
+			return err
+		}
 	}
 	if !*yes {
 		after, err := typedBucket(current)

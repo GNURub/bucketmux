@@ -50,6 +50,7 @@ func ProtectionLosses(current, next Bucket) []string {
 	if len(dropped) > 0 {
 		losses = append(losses, "replication to "+strings.Join(dropped, ", ")+" stops")
 	}
+	losses = append(losses, PlacementLosses(current, next)...)
 	for _, rule := range current.LifecycleRules {
 		if !slices.Contains(next.LifecycleRules, rule) {
 			losses = append(losses, fmt.Sprintf("lifecycle rule %q is removed or changed", rule.ID))

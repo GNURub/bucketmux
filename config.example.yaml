@@ -88,6 +88,30 @@ buckets:
     # Optional: provider IDs where objects in this bucket should be replicated.
     # Empty or omitted means no replication.
     replication_provider_ids: []
+    # Optional placement, instead of replication_provider_ids (setting both is an
+    # error). Primaries go only to the shards; the current version of each object
+    # is then copied, asynchronously, to the targets of its primary. Noncurrent
+    # versions and trash keep one copy. A shard that is disabled, paused, full,
+    # staging (provider setting role: staging) or refuses the object size is
+    # skipped; with no shard left, uploads fail with 507. Uploads are accepted
+    # while copy targets are down or full. A change applies to later writes only:
+    # it moves nothing, there is no backfill of new targets and no prune of old
+    # copies yet. While set here, this file is authoritative: every start applies
+    # it over changes made through the admin API or CLI. Removing it takes the
+    # admin API or CLI, not this file. See "Bucket placement" in README.md.
+    # placement:
+    #   # rendezvous (default): a stable shard per object key, by weight.
+    #   # priority: the shards by provider priority, cost and free space.
+    #   strategy: rendezvous
+    #   shards:
+    #     - {provider: r2-a, weight: 1} # weight 1-1000, default 1
+    #     - {provider: s3-a, weight: 1}
+    #   replicas:
+    #     # Every object also on r2-b and s3-b: three copies.
+    #     - to: [r2-b, s3-b]
+    #     # Or pairs, two copies:
+    #     # - {from: [r2-a], to: [r2-b]}
+    #     # - {from: [s3-a], to: [s3-b]}
     # Omitted protection fields preserve settings changed through the admin UI.
     versioning_enabled: true
     trash_enabled: true

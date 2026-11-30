@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,10 +18,66 @@ type ProviderLister interface {
 
 type PlacementRouter struct {
 	store ProviderLister
+	// placement restricts the choice to its shards; nil chooses among all
+	// providers.
+	placement *domain.BucketPlacement
+	// accounts is the listing of the last choice of a placed router.
+	accounts []domain.ProviderAccount
 }
 
 func NewPlacementRouter(store ProviderLister) *PlacementRouter {
 	return &PlacementRouter{store: store}
+}
+
+// For returns the router of one write to a bucket with placement: it never
+// chooses outside the shards. Without a placement it is r itself. A placed router
+// keeps the state of its write, so it must not be shared.
+func (r *PlacementRouter) For(placement *domain.BucketPlacement) *PlacementRouter {
+	if placement == nil {
+		return r
+	}
+	return &PlacementRouter{store: r.store, placement: placement}
+}
+
+// Accounts is every provider account, disabled ones included, as the last choice
+// of a placed router read them. It is nil without a placement.
+func (r *PlacementRouter) Accounts() []domain.ProviderAccount {
+	return r.accounts
+}
+
+func (r *PlacementRouter) rendezvous() bool {
+	return r.placement != nil && r.placement.Strategy != domain.PlacementStrategyPriority
+}
+
+// AsPreferred reports whether a write loses nothing by going to other instead of
+// than, so that nothing is worth waiting for. Rendezvous shards are all equally
+// preferred: their ranking only spreads keys, and the index records where each
+// object went.
+func (r *PlacementRouter) AsPreferred(other, than domain.ProviderAccount) bool {
+	return r.rendezvous() || other.Priority <= than.Priority
+}
+
+// eligible lists the enabled providers a write may use. With a placement those
+// are its shards, except the ones that became staging providers.
+func (r *PlacementRouter) eligible(ctx context.Context) ([]domain.ProviderAccount, error) {
+	if r.placement == nil {
+		return r.store.ListProviders(ctx, true)
+	}
+	// One listing, as without a placement, that also describes the replica
+	// targets.
+	accounts, err := r.store.ListProviders(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	r.accounts = accounts
+	shards := r.placement.ShardIDs()
+	var out []domain.ProviderAccount
+	for _, account := range accounts {
+		if account.Enabled && !domain.IsStagingProvider(account) && slices.Contains(shards, account.ID) {
+			out = append(out, account)
+		}
+	}
+	return out, nil
 }
 
 func (r *PlacementRouter) Choose(ctx context.Context, input domain.PutObjectInput, exclude map[string]bool) (domain.ProviderAccount, error) {
@@ -31,9 +88,10 @@ func (r *PlacementRouter) Choose(ctx context.Context, input domain.PutObjectInpu
 // ChooseWithShortfall also returns the providers that were passed over only for
 // lack of free capacity and that releasing bytes on may make preferable: those
 // of a higher priority than the choice, or all of them when there is none. A
-// provider of the same priority as the choice is as good, so it is not listed.
+// provider as preferred as the choice (see AsPreferred) is as good, so it is not
+// listed.
 func (r *PlacementRouter) ChooseWithShortfall(ctx context.Context, input domain.PutObjectInput, exclude map[string]bool) (domain.ProviderAccount, []string, error) {
-	providers, err := r.store.ListProviders(ctx, true)
+	providers, err := r.eligible(ctx)
 	if err != nil {
 		return domain.ProviderAccount{}, nil, err
 	}
@@ -58,6 +116,9 @@ func (r *PlacementRouter) ChooseWithShortfall(ctx context.Context, input domain.
 	if len(candidates) == 0 {
 		return domain.ProviderAccount{}, shortfall(short, nil), ErrNoProviderAvailable
 	}
+	if r.rendezvous() {
+		return r.highestRank(candidates, input), nil, nil
+	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		leftFree := remaining(candidates[i])
 		rightFree := remaining(candidates[j])
@@ -75,6 +136,17 @@ func (r *PlacementRouter) ChooseWithShortfall(ctx context.Context, input domain.
 		return candidates[i].ID < candidates[j].ID
 	})
 	return candidates[0], shortfall(short, &candidates[0]), nil
+}
+
+// highestRank returns the candidate whose shard ranks first for the key.
+// candidates must be shards, and at least one.
+func (r *PlacementRouter) highestRank(candidates []domain.ProviderAccount, input domain.PutObjectInput) domain.ProviderAccount {
+	for _, id := range RankShards(r.placement.Shards, input.Bucket, input.Key) {
+		if i := slices.IndexFunc(candidates, func(p domain.ProviderAccount) bool { return p.ID == id }); i >= 0 {
+			return candidates[i]
+		}
+	}
+	return candidates[0]
 }
 
 func lacksCapacity(p domain.ProviderAccount, input domain.PutObjectInput) bool {

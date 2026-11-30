@@ -19,6 +19,7 @@ import (
 
 	"github.com/gnurub/bucketmux/internal/domain"
 	"github.com/gnurub/bucketmux/internal/provider"
+	placement "github.com/gnurub/bucketmux/internal/router"
 	"github.com/gnurub/bucketmux/internal/store"
 )
 
@@ -264,7 +265,8 @@ type reclaimMode int
 const (
 	// reclaimOrRefuse: no other provider can take the write.
 	reclaimOrRefuse reclaimMode = iota
-	// reclaimBeforeSpillOver: only a provider of a lower priority can.
+	// reclaimBeforeSpillOver: only a less preferred provider can, which is one
+	// of a lower priority. Rendezvous shards never are (see AsPreferred).
 	reclaimBeforeSpillOver
 	// reclaimNever: an equally preferred provider can, so nothing is waited for.
 	reclaimNever
@@ -275,14 +277,14 @@ type reclaimBudget struct{ spent time.Duration }
 
 // reclaimModeFor decides what the write of input may do when primary refused its
 // reservation.
-func (s *Service) reclaimModeFor(ctx context.Context, input domain.PutObjectInput, primary domain.ProviderAccount, excluded map[string]bool) reclaimMode {
+func reclaimModeFor(ctx context.Context, router *placement.PlacementRouter, input domain.PutObjectInput, primary domain.ProviderAccount, excluded map[string]bool) reclaimMode {
 	without := maps.Clone(excluded)
 	without[primary.ID] = true
-	other, err := s.Router.Choose(ctx, input, without)
+	other, err := router.Choose(ctx, input, without)
 	switch {
 	case err != nil:
 		return reclaimOrRefuse
-	case other.Priority <= primary.Priority:
+	case router.AsPreferred(other, primary):
 		return reclaimNever
 	default:
 		return reclaimBeforeSpillOver
@@ -312,9 +314,9 @@ func (a placementAttempt) monthlyLimitBytes() int64 {
 }
 
 // routerChooses reports whether the router now places input on one of wanted.
-func (s *Service) routerChooses(ctx context.Context, input domain.PutObjectInput, excluded map[string]bool, wanted []string) func() (bool, error) {
+func routerChooses(ctx context.Context, router *placement.PlacementRouter, input domain.PutObjectInput, excluded map[string]bool, wanted []string) func() (bool, error) {
 	return func() (bool, error) {
-		chosen, _, err := s.Router.ChooseWithShortfall(ctx, input, excluded)
+		chosen, _, err := router.ChooseWithShortfall(ctx, input, excluded)
 		return err == nil && slices.Contains(wanted, chosen.ID), nil
 	}
 }
@@ -960,6 +962,9 @@ func (s *Service) blobLocator(ctx context.Context) (func(domain.ObjectRecord) st
 // applyObjectChange commits change. The cleanups it enqueued are durable and run
 // in the cleanup worker, so that requests do not wait for physical deletes.
 func (s *Service) applyObjectChange(ctx context.Context, change store.ObjectChange) error {
+	if s.beforeContentCommit != nil && change.Next != nil {
+		s.beforeContentCommit()
+	}
 	cleanups, err := s.Store.ApplyObjectChange(ctx, change)
 	if err != nil {
 		return err

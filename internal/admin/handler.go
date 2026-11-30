@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -532,22 +533,65 @@ func (h *Handler) createBucketFromForm(w http.ResponseWriter, r *http.Request) {
 	trashRetentionDays, _ := strconv.Atoi(defaultString(r.FormValue("trash_retention_days"), "30"))
 	defaultRetentionDays, _ := strconv.Atoi(r.FormValue("default_retention_days"))
 	expireAfterDays, _ := strconv.Atoi(r.FormValue("lifecycle_expire_days"))
-	bucket := domain.Bucket{Name: strings.TrimSpace(r.FormValue("name")), ReplicationEnabled: len(replicationProviderIDs) > 0, ReplicationProviderIDs: replicationProviderIDs, VersioningEnabled: r.FormValue("versioning_enabled") == "on", TrashEnabled: r.FormValue("trash_enabled") == "on", TrashRetentionDays: trashRetentionDays, ObjectLockEnabled: r.FormValue("object_lock_enabled") == "on", DefaultRetentionMode: strings.ToUpper(r.FormValue("default_retention_mode")), DefaultRetentionDays: defaultRetentionDays}
-	if expireAfterDays > 0 {
-		bucket.LifecycleRules = []domain.LifecycleRule{{ID: "default-expiration", Prefix: strings.TrimLeft(r.FormValue("lifecycle_prefix"), "/"), ExpireAfterDays: expireAfterDays, Enabled: true}}
-	}
-	if bucket.ObjectLockEnabled {
-		bucket.VersioningEnabled = true
-	}
-	if bucket.Name == "" {
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
 		h.index(w, r, "Bucket name is required")
 		return
 	}
-	if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
+	// configure sets what the form has fields for and keeps everything else.
+	configure := func(bucket *domain.Bucket) {
+		// The form shows no stored targets, so on a bucket whose placement
+		// determines them, selecting none says nothing about them.
+		if bucket.Placement == nil || len(replicationProviderIDs) > 0 {
+			bucket.ReplicationProviderIDs = replicationProviderIDs
+			bucket.ReplicationEnabled = len(replicationProviderIDs) > 0
+		}
+		bucket.ObjectLockEnabled = r.FormValue("object_lock_enabled") == "on"
+		bucket.VersioningEnabled = r.FormValue("versioning_enabled") == "on" || bucket.ObjectLockEnabled
+		bucket.TrashEnabled = r.FormValue("trash_enabled") == "on"
+		bucket.TrashRetentionDays = trashRetentionDays
+		bucket.DefaultRetentionMode = strings.ToUpper(r.FormValue("default_retention_mode"))
+		bucket.DefaultRetentionDays = defaultRetentionDays
+		if expireAfterDays <= 0 {
+			return
+		}
+		rule := domain.LifecycleRule{ID: "default-expiration", Prefix: strings.TrimLeft(r.FormValue("lifecycle_prefix"), "/"), ExpireAfterDays: expireAfterDays, Enabled: true}
+		rules := slices.Clone(bucket.LifecycleRules)
+		if i := slices.IndexFunc(rules, func(existing domain.LifecycleRule) bool { return existing.ID == rule.ID }); i >= 0 {
+			rules[i] = rule
+		} else {
+			rules = append(rules, rule)
+		}
+		bucket.LifecycleRules = rules
+	}
+	if err := h.createOrModifyBucket(r.Context(), name, configure); err != nil {
 		h.index(w, r, "Could not save bucket: "+err.Error())
 		return
 	}
 	h.redirectHome(w, r)
+}
+
+func (h *Handler) createOrModifyBucket(ctx context.Context, name string, configure func(*domain.Bucket)) error {
+	err := h.svc.ModifyBucket(ctx, name, configure)
+	if !errors.Is(err, store.ErrNoSuchBucket) {
+		return err
+	}
+	bucket := domain.Bucket{Name: name}
+	configure(&bucket)
+	if created, err := h.svc.CreateBucket(ctx, bucket); err != nil || created {
+		return err
+	}
+	// It was created meanwhile.
+	return h.svc.ModifyBucket(ctx, name, configure)
+}
+
+// normalizeBucketTargets cleans the replication targets of a bucket sent by a
+// client. Absent targets stay nil, which keeps those of a placement.
+func normalizeBucketTargets(bucket *domain.Bucket) {
+	if bucket.ReplicationProviderIDs != nil {
+		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
+	}
+	bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
 }
 
 func (h *Handler) redirectHome(w http.ResponseWriter, r *http.Request) {
@@ -1250,8 +1294,7 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusBadRequest, "invalid-bucket", "name is required")
 			return
 		}
-		bucket.ReplicationProviderIDs = normalizeProviderIDs(bucket.ReplicationProviderIDs)
-		bucket.ReplicationEnabled = len(bucket.ReplicationProviderIDs) > 0
+		normalizeBucketTargets(&bucket)
 		// Client-sent times are ignored. if_updated_at makes the upsert
 		// conditional on the record the client read.
 		bucket.CreatedAt, bucket.UpdatedAt = time.Time{}, time.Time{}
@@ -1263,7 +1306,8 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 			}
 			bucket.UpdatedAt = updated
 		}
-		if err := h.svc.SaveBucket(r.Context(), bucket); err != nil {
+		saved, err := h.svc.SaveAndResolveBucket(r.Context(), bucket)
+		if err != nil {
 			status := http.StatusInternalServerError
 			switch {
 			case errors.Is(err, app.ErrInvalidBucketState):
@@ -1276,7 +1320,7 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, status, "bucket-upsert-failed", err.Error())
 			return
 		}
-		writeJSON(w, http.StatusCreated, bucket)
+		writeJSON(w, http.StatusCreated, saved)
 	default:
 		writeProblem(w, http.StatusMethodNotAllowed, "method-not-allowed", "method is not allowed")
 	}
@@ -1287,6 +1331,10 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) bucketByName(w http.ResponseWriter, r *http.Request, name string) {
 	if bucket, ok := strings.CutSuffix(name, "/lifecycle"); ok {
 		h.bucketLifecycle(w, r, bucket)
+		return
+	}
+	if bucket, ok := strings.CutSuffix(name, "/placement"); ok {
+		h.bucketPlacement(w, r, bucket)
 		return
 	}
 	if bucket, ok := strings.CutSuffix(name, "/notifications"); ok {
@@ -2221,7 +2269,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         <section id="cost-card" class="card" data-search-section>
           <div class="card-header"><div><h2 class="card-title">Cost optimizer</h2><p class="card-desc">Estimated opportunities based on configured storage price and available capacity. Review before starting a migration.</p></div><div class="card-header-actions"><button class="btn compact secondary" type="button" data-open-dialog="placement-dialog">Simulate placement</button></div></div>
           <div class="card-body table-wrap">
-            {{if .CostOptimizations}}<table class="table"><thead><tr><th>From</th><th>To</th><th>Data</th><th>Estimated saving / month</th></tr></thead><tbody>{{range .CostOptimizations}}<tr><td><span class="mono">{{.SourceProviderID}}</span></td><td><span class="mono">{{.TargetProviderID}}</span></td><td>{{formatBytes .Bytes}}</td><td><span class="name">{{printf "$%.2f" .EstimatedMonthlySaving}}</span></td></tr>{{end}}</tbody></table>{{else}}<div class="empty">Add cost per GB/month to provider routing settings to receive optimization suggestions.</div>{{end}}
+            {{if .CostOptimizations}}<table class="table"><thead><tr><th>From</th><th>To</th><th>Data</th><th>Estimated saving / month</th></tr></thead><tbody>{{range .CostOptimizations}}<tr><td><span class="mono">{{.SourceProviderID}}</span></td><td><span class="mono">{{.TargetProviderID}}</span>{{if .Note}}<span class="sub">{{.Note}}</span>{{end}}</td><td>{{formatBytes .Bytes}}</td><td><span class="name">{{printf "$%.2f" .EstimatedMonthlySaving}}</span></td></tr>{{end}}</tbody></table>{{else}}<div class="empty">Add cost per GB/month to provider routing settings to receive optimization suggestions.</div>{{end}}
           </div>
         </section>
 
@@ -3309,7 +3357,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
             (payload.providers || []).forEach((provider) => { const row = document.createElement('tr'); [provider.provider_name + (provider.recommended ? ' · recommended' : ''), provider.eligible ? 'yes' : provider.reason, humanBytes(provider.remaining_bytes), '$' + Number(provider.projected_monthly_cost || 0).toFixed(2)].forEach((value) => { const cell = document.createElement('td'); cell.textContent = value; row.appendChild(cell); }); body.appendChild(row); });
             table.appendChild(body); placementResults.appendChild(table);
           }
-          setNotice(placementStatus, 'success', 'Placement simulation complete. No data was written.');
+          setNotice(placementStatus, 'success', 'Placement simulation complete. No data was written.' + (payload.note ? ' Note: ' + payload.note + '.' : ''));
         } catch (error) { setNotice(placementStatus, 'error', error.message || 'Placement simulation failed'); }
       });
 

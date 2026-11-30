@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,13 +80,62 @@ func (s *Service) RepairObject(ctx context.Context, bucket, key string) (RepairR
 	if err := verifyBlobContent(ctx, adapter, decrypted, restored, object.Size, checksum); err != nil {
 		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
 	}
-	cleanups, err := s.Store.RelocateObject(ctx, store.Relocation{From: object, To: restored, IntentID: intent.ID, RepointVersions: true})
+	var owed, cleanups []string
+	var placed domain.Bucket
+	var note string
+	replaced := false
+	for attempt := 1; ; attempt++ {
+		if owed, placed, note, err = s.repairedCopies(ctx, bucket, account); err != nil {
+			return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
+		}
+		if s.beforeContentCommit != nil {
+			s.beforeContentCommit()
+		}
+		cleanups, err = s.Store.RelocateObject(ctx, store.Relocation{From: object, To: restored, IntentID: intent.ID, RepointVersions: true, ReplicaTargets: owed, Placement: &store.PlacementGuard{Expected: placed.Placement}})
+		if !errors.Is(err, store.ErrPlacementChanged) || attempt >= maxCommitAttempts {
+			break
+		}
+		replaced = true
+	}
 	if err != nil {
 		return RepairResult{}, fmt.Errorf("restore primary object: %w", err)
 	}
 	committed = true
+	if replaced {
+		s.alertOffShardCommit(ctx, placed, key, account.ID)
+	}
 	s.runBlobCleanups(ctx, cleanups)
-	return RepairResult{Bucket: bucket, Key: key, Repaired: true, Message: "primary object restored from a replica"}, nil
+	if len(owed) > 0 {
+		signalWorker(s.replicationWake)
+		if err := s.refreshObjectReplicaStatus(ctx, bucket, key); err != nil {
+			return RepairResult{}, err
+		}
+	}
+	if note != "" {
+		log.Printf("repair %s/%s: %s", bucket, key, note)
+		note = "; " + note
+	}
+	return RepairResult{Bucket: bucket, Key: key, Repaired: true, Message: "primary object restored from a replica" + note}, nil
+}
+
+// repairedCopies returns the copies that a repaired primary of a bucket with a
+// placement owes, and the bucket that decided them; those it already has stay as
+// they are. A repair restores the primary where it is, so the note says when
+// that is outside the shards.
+func (s *Service) repairedCopies(ctx context.Context, bucketName string, primary domain.ProviderAccount) ([]string, domain.Bucket, string, error) {
+	bucket, err := s.Store.GetBucket(ctx, bucketName)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, domain.Bucket{}, "", nil
+	}
+	if err != nil || bucket.Placement == nil {
+		return nil, bucket, "", err
+	}
+	note := ""
+	if !slices.Contains(bucket.Placement.ShardIDs(), primary.ID) {
+		note = fmt.Sprintf("it stays on %q, which is not a shard of the bucket placement", primary.ID)
+	}
+	targets, err := s.readCopyTargets(ctx, bucket, primary.ID)
+	return targets, bucket, note, err
 }
 
 // spoolVerifiedReplica stages the first replica of the current generation whose

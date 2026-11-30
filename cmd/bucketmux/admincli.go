@@ -47,6 +47,19 @@ Buckets:
   buckets lifecycle set NAME --file FILE [--yes]  Replace all rules (YAML or JSON list)
   buckets lifecycle remove NAME --id ID --yes
   buckets lifecycle clear NAME --yes
+  buckets placement show NAME               Show shards, copies and warnings
+  buckets placement set NAME --shards ID[=WEIGHT],ID...
+      [--replicate-to ID,ID | --replica-rule FROM:TO ...]
+      [--strategy rendezvous|priority] [--yes]  Replace the whole placement.
+      --replicate-to copies every shard to those providers; --replica-rule is
+      repeatable and FROM and TO are comma-separated ids. Primaries go only to
+      the shards: rendezvous (default) picks one per object key by weight,
+      priority takes them in provider priority order and ignores weights. A
+      shard that cannot take a write is skipped; when none can, the upload
+      fails. Each object is then copied to the targets of its primary, only the
+      current version, and later. A change applies to later writes: it does not
+      move existing objects, copy them to new targets or remove extra copies.
+  buckets placement remove NAME --yes       Keeps the replication targets
   buckets notifications get NAME [--table]  Show event notifications
   buckets notifications set NAME --file FILE [--yes]  Replace them all; FILE is a
       YAML or JSON list of {id, hook_id, events, prefix, suffix}, with events
@@ -55,7 +68,7 @@ Buckets:
 
   --yes is required whenever a change removes or weakens protection
   (versioning, trash or its retention, default retention, replication targets,
-  an existing lifecycle rule), adds or changes an enabled lifecycle rule that
+  a placement, its shards or their replica targets, an existing lifecycle rule), adds or changes an enabled lifecycle rule that
   expires objects or purges trash, sets or lengthens a COMPLIANCE default
   retention, or removes or changes stored notifications or object tags. The
   error says what would happen. A change fails if the bucket or its rules
@@ -106,7 +119,8 @@ Jobs:
   migrations list [--limit N] [--table]
   migrations create --bucket B [--prefix P] --source ID --target ID
       [--mode copy|move] [--confirm PHRASE]
-      A move requires the phrase "Migrate permanently".
+      A move requires the phrase "Migrate permanently", and in a bucket with a
+      placement it may only target one of its shards.
   inventory list [--table]
   inventory create --provider ID --bucket B [--remote-bucket R] [--prefix P]
       [--mode import|reconcile]

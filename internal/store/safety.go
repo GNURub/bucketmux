@@ -32,8 +32,8 @@ func (s *Store) UpdateBucket(ctx context.Context, b domain.Bucket) (bool, error)
 	}
 	// bucketRow orders the columns of bucketInsert: the name, the settings,
 	// created_at and updated_at.
-	settings := append(append([]any{}, args[1:10]...), args[11], b.Name, boolToInt(b.ObjectLockEnabled))
-	query := `UPDATE buckets SET replication_enabled = ?, replication_provider_ids_json = ?, versioning_enabled = ?, trash_enabled = ?, trash_retention_days = ?, object_lock_enabled = ?, default_retention_mode = ?, default_retention_days = ?, lifecycle_rules_json = ?, updated_at = ? WHERE name = ? AND (object_lock_enabled = 0 OR CAST(? AS INTEGER) = 1)`
+	settings := append(append([]any{}, args[1:11]...), args[12], b.Name, boolToInt(b.ObjectLockEnabled))
+	query := `UPDATE buckets SET replication_enabled = ?, replication_provider_ids_json = ?, versioning_enabled = ?, trash_enabled = ?, trash_retention_days = ?, object_lock_enabled = ?, default_retention_mode = ?, default_retention_days = ?, lifecycle_rules_json = ?, placement_json = ?, updated_at = ? WHERE name = ? AND (object_lock_enabled = 0 OR CAST(? AS INTEGER) = 1)`
 	if !b.UpdatedAt.IsZero() {
 		query += ` AND updated_at = ?`
 		settings = append(settings, b.UpdatedAt.UTC().Format(time.RFC3339Nano))
@@ -72,8 +72,8 @@ func (s *Store) UpdateBucketLifecycleRules(ctx context.Context, name string, rul
 }
 
 const bucketInsert = `
-INSERT INTO buckets (name, replication_enabled, replication_provider_ids_json, versioning_enabled, trash_enabled, trash_retention_days, object_lock_enabled, default_retention_mode, default_retention_days, lifecycle_rules_json, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+INSERT INTO buckets (name, replication_enabled, replication_provider_ids_json, versioning_enabled, trash_enabled, trash_retention_days, object_lock_enabled, default_retention_mode, default_retention_days, lifecycle_rules_json, placement_json, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 func bucketRow(b domain.Bucket) ([]any, error) {
 	now := time.Now().UTC()
@@ -91,7 +91,11 @@ func bucketRow(b domain.Bucket) ([]any, error) {
 	if b.TrashRetentionDays <= 0 {
 		b.TrashRetentionDays = domain.DefaultTrashRetentionDays
 	}
-	return []any{b.Name, boolToInt(b.ReplicationEnabled), string(replicationProviderIDs), boolToInt(b.VersioningEnabled), boolToInt(b.TrashEnabled), b.TrashRetentionDays, boolToInt(b.ObjectLockEnabled), b.DefaultRetentionMode, b.DefaultRetentionDays, string(lifecycleRules), b.CreatedAt.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)}, nil
+	placement, err := encodePlacement(b.Placement)
+	if err != nil {
+		return nil, err
+	}
+	return []any{b.Name, boolToInt(b.ReplicationEnabled), string(replicationProviderIDs), boolToInt(b.VersioningEnabled), boolToInt(b.TrashEnabled), b.TrashRetentionDays, boolToInt(b.ObjectLockEnabled), b.DefaultRetentionMode, b.DefaultRetentionDays, string(lifecycleRules), placement, b.CreatedAt.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)}, nil
 }
 
 // execOne runs a conditional write and reports whether it changed exactly one

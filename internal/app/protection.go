@@ -422,18 +422,45 @@ func (s *Service) tryRestoreLatestObjectVersion(ctx context.Context, bucket doma
 }
 
 func (s *Service) restoreVersionAsCurrent(ctx context.Context, bucket domain.Bucket, object domain.ObjectRecord) error {
-	targets := replicaTargets(bucket, object.ProviderAccountID)
-	object.ReplicaStatus = "none"
-	if len(targets) > 0 {
-		object.ReplicaStatus = "pending"
-	}
 	object.Generation = newGeneration()
 	object.UpdatedAt = time.Now().UTC()
-	err := s.applyObjectChange(ctx, store.ObjectChange{Bucket: object.Bucket, Key: object.Key, Next: &object, RequireVersionID: object.VersionID, ReplicaTargets: targets})
-	if err == nil && len(targets) > 0 {
-		signalWorker(s.replicationWake)
+	return s.applyRestore(ctx, bucket, &object, store.ObjectChange{Bucket: object.Bucket, Key: object.Key, RequireVersionID: object.VersionID})
+}
+
+// applyRestore commits change, which makes object current again, with the copies
+// the bucket asks of its primary when it commits.
+func (s *Service) applyRestore(ctx context.Context, bucket domain.Bucket, object *domain.ObjectRecord, change store.ObjectChange) error {
+	replaced := false
+	for attempt := 1; ; attempt++ {
+		targets, err := s.readCopyTargets(ctx, bucket, object.ProviderAccountID)
+		if err != nil {
+			return err
+		}
+		object.ReplicaStatus = "none"
+		if len(targets) > 0 {
+			object.ReplicaStatus = "pending"
+		}
+		change.Next, change.ReplicaTargets = object, targets
+		change.Placement = &store.PlacementGuard{Expected: bucket.Placement}
+		err = s.applyObjectChange(ctx, change)
+		if errors.Is(err, store.ErrPlacementChanged) && attempt < maxCommitAttempts {
+			if bucket, err = s.latestReplication(ctx, bucket); err != nil {
+				return err
+			}
+			replaced = true
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(targets) > 0 {
+			signalWorker(s.replicationWake)
+		}
+		if replaced {
+			s.alertOffShardCommit(ctx, bucket, object.Key, object.ProviderAccountID)
+		}
+		return nil
 	}
-	return err
 }
 
 func (s *Service) GetObjectVersion(ctx context.Context, bucket, key, versionID string) (io.ReadCloser, domain.ObjectRecord, error) {
@@ -559,22 +586,14 @@ func (s *Service) RestoreTrashObject(ctx context.Context, id string) (domain.Obj
 		return domain.ObjectRecord{}, err
 	}
 	restored := trash.Object
-	targets := replicaTargets(bucket, restored.ProviderAccountID)
-	restored.ReplicaStatus = "none"
-	if len(targets) > 0 {
-		restored.ReplicaStatus = "pending"
-	}
 	restored.Generation = newGeneration()
 	restored.UpdatedAt = time.Now().UTC()
-	err = s.applyObjectChange(ctx, store.ObjectChange{Bucket: restored.Bucket, Key: restored.Key, Next: &restored, RemoveTrash: &trash, ReplicaTargets: targets})
+	err = s.applyRestore(ctx, bucket, &restored, store.ObjectChange{Bucket: restored.Bucket, Key: restored.Key, RemoveTrash: &trash})
 	if errors.Is(err, store.ErrGenerationConflict) {
 		return domain.ObjectRecord{}, fmt.Errorf("object already exists")
 	}
 	if err != nil {
 		return domain.ObjectRecord{}, err
-	}
-	if len(targets) > 0 {
-		signalWorker(s.replicationWake)
 	}
 	return restored, nil
 }

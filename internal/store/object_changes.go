@@ -43,6 +43,10 @@ type ObjectChange struct {
 	RemoveTrash      *domain.TrashRecord
 	// ReplicaTargets receive a pending replica of Next.
 	ReplicaTargets []string
+	// Placement, set when ReplicaTargets were decided for Next, makes the change
+	// fail with ErrPlacementChanged once the bucket has another placement. The
+	// bucket check reads it, so it costs no statement.
+	Placement *PlacementGuard
 	// IntentID is the write intent of the blob of Next. Consuming it proves
 	// that no cleanup claimed the blob, so it needs no renewal before this.
 	IntentID string
@@ -135,7 +139,7 @@ func (s *Store) ApplyObjectChange(ctx context.Context, change ObjectChange) ([]s
 			released = append(released, trash.Object)
 		}
 		if change.Next != nil || len(change.AddVersions) > 0 || change.AddTrash != nil {
-			if err := s.requireBucket(ctx, tx, change.Bucket); err != nil {
+			if err := s.requireBucketForChange(ctx, tx, change); err != nil {
 				return err
 			}
 		}
@@ -158,6 +162,19 @@ func (s *Store) ApplyObjectChange(ctx context.Context, change ObjectChange) ([]s
 		return nil, err
 	}
 	return cleanups, nil
+}
+
+// requireBucketForChange is requireBucket, also holding the bucket to the
+// placement guard of change.
+func (s *Store) requireBucketForChange(ctx context.Context, tx *sql.Tx, change ObjectChange) error {
+	if change.Placement == nil {
+		return s.requireBucket(ctx, tx, change.Bucket)
+	}
+	err := s.guardPlacement(ctx, tx, change.Bucket, *change.Placement)
+	if errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: %s", ErrNoSuchBucket, change.Bucket)
+	}
+	return err
 }
 
 // requireNotCurrentVersion fails when the version is the current object, which
@@ -303,6 +320,11 @@ type Relocation struct {
 	// RepointVersions also moves the versions stored in the old blob, which is
 	// only right when that blob is lost.
 	RepointVersions bool
+	// ReplicaTargets receive a pending replica of To unless they have a row of
+	// this key already.
+	ReplicaTargets []string
+	// Placement is as in ObjectChange, except that a missing bucket has none.
+	Placement *PlacementGuard
 }
 
 // RelocateObject repoints the index only while it still holds From. The content
@@ -325,9 +347,24 @@ func (s *Store) RelocateObject(ctx context.Context, move Relocation) ([]string, 
 		if err := s.txExpectOne(ctx, tx, ErrGenerationConflict, `UPDATE objects SET provider_account_id = ?, remote_bucket = ?, remote_key = ?, size = ?, content_type = ?, etag = ?, checksum_sha256 = ?, s3_etag = ?, headers_json = ?, attributes_blob = ? WHERE `+generationMatch, append(args, generationArgs(move.From)...)...); err != nil {
 			return err
 		}
+		if guard := move.Placement; guard != nil {
+			err := s.guardPlacement(ctx, tx, to.Bucket, *guard)
+			if errors.Is(err, ErrNotFound) && guard.Expected == nil {
+				err = nil
+			}
+			if err != nil {
+				return err
+			}
+		}
 		released, err := s.takeReplicas(ctx, tx, oneReplica, to.Bucket, to.Key, to.ProviderAccountID)
 		if err != nil {
 			return err
+		}
+		for _, target := range move.ReplicaTargets {
+			query, args := replicaInsert(domain.ObjectReplica{Bucket: to.Bucket, Key: to.Key, ProviderAccountID: target, Generation: move.From.Generation, Size: to.Size, ChecksumSHA256: to.ChecksumSHA256, Status: "pending", MaxAttempts: 5})
+			if _, err := tx.ExecContext(ctx, s.rebind(query+` ON CONFLICT(bucket, key, provider_account_id) DO NOTHING`), args...); err != nil {
+				return fmt.Errorf("record owed replica: %w", err)
+			}
 		}
 		if move.RepointVersions {
 			if err := s.repointVersions(ctx, tx, move.From, to); err != nil {

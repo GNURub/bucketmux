@@ -313,6 +313,7 @@ CREATE TABLE IF NOT EXISTS buckets (
   default_retention_mode TEXT NOT NULL DEFAULT '',
   default_retention_days INTEGER NOT NULL DEFAULT 0,
   lifecycle_rules_json TEXT NOT NULL DEFAULT '[]',
+  placement_json TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -715,6 +716,7 @@ DELETE FROM object_attributes WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.
 		{"default_retention_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"default_retention_days", "INTEGER NOT NULL DEFAULT 0"},
 		{"lifecycle_rules_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"placement_json", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.addColumnIfMissing(ctx, executor, "buckets", column.name, column.definition); err != nil {
 			return err
@@ -931,11 +933,15 @@ var ErrProviderInUse = errors.New("provider is still in use")
 
 // DeleteProvider removes a provider that nothing needs any more. Without its
 // account, referenced objects could not be read and pending cleanups would
-// never delete their blobs.
+// never delete their blobs. A provider that a bucket placement names stays too:
+// the placement would be invalid.
 func (s *Store) DeleteProvider(ctx context.Context, id string) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		// The row lock serialises with capacity reservations of new uploads.
 		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE provider_accounts SET updated_at = updated_at WHERE id = ?`), id); err != nil {
+			return err
+		}
+		if err := s.requireNoPlacementUse(ctx, tx, id); err != nil {
 			return err
 		}
 		usage, err := s.providerUsage(ctx, tx, id)
@@ -1160,8 +1166,10 @@ func (s *Store) UpsertBucket(ctx context.Context, b domain.Bucket) error {
 	if err != nil {
 		return err
 	}
+	// A record without a placement keeps the stored one: only
+	// UpdateBucketPlacement and UpdateBucket remove it.
 	_, err = s.exec(ctx, bucketInsert+`
-ON CONFLICT(name) DO UPDATE SET replication_enabled=excluded.replication_enabled, replication_provider_ids_json=excluded.replication_provider_ids_json, versioning_enabled=excluded.versioning_enabled, trash_enabled=excluded.trash_enabled, trash_retention_days=excluded.trash_retention_days, object_lock_enabled=excluded.object_lock_enabled, default_retention_mode=excluded.default_retention_mode, default_retention_days=excluded.default_retention_days, lifecycle_rules_json=excluded.lifecycle_rules_json, updated_at=excluded.updated_at`, args...)
+ON CONFLICT(name) DO UPDATE SET replication_enabled=excluded.replication_enabled, replication_provider_ids_json=excluded.replication_provider_ids_json, versioning_enabled=excluded.versioning_enabled, trash_enabled=excluded.trash_enabled, trash_retention_days=excluded.trash_retention_days, object_lock_enabled=excluded.object_lock_enabled, default_retention_mode=excluded.default_retention_mode, default_retention_days=excluded.default_retention_days, lifecycle_rules_json=excluded.lifecycle_rules_json, placement_json=CASE WHEN excluded.placement_json = '' THEN buckets.placement_json ELSE excluded.placement_json END, updated_at=excluded.updated_at`, args...)
 	return err
 }
 
@@ -1169,9 +1177,9 @@ func (s *Store) GetBucket(ctx context.Context, name string) (domain.Bucket, erro
 	var b domain.Bucket
 	var replication, versioning, trash, objectLock int
 	var replicationProviderIDsJSON string
-	var lifecycleRulesJSON string
+	var lifecycleRulesJSON, placementJSON string
 	var created, updated string
-	err := s.queryRow(ctx, `SELECT name, replication_enabled, replication_provider_ids_json, versioning_enabled, trash_enabled, trash_retention_days, object_lock_enabled, default_retention_mode, default_retention_days, lifecycle_rules_json, created_at, updated_at FROM buckets WHERE name = ?`, name).Scan(&b.Name, &replication, &replicationProviderIDsJSON, &versioning, &trash, &b.TrashRetentionDays, &objectLock, &b.DefaultRetentionMode, &b.DefaultRetentionDays, &lifecycleRulesJSON, &created, &updated)
+	err := s.queryRow(ctx, `SELECT name, replication_enabled, replication_provider_ids_json, versioning_enabled, trash_enabled, trash_retention_days, object_lock_enabled, default_retention_mode, default_retention_days, lifecycle_rules_json, placement_json, created_at, updated_at FROM buckets WHERE name = ?`, name).Scan(&b.Name, &replication, &replicationProviderIDsJSON, &versioning, &trash, &b.TrashRetentionDays, &objectLock, &b.DefaultRetentionMode, &b.DefaultRetentionDays, &lifecycleRulesJSON, &placementJSON, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Bucket{}, ErrNotFound
 	}
@@ -1184,13 +1192,16 @@ func (s *Store) GetBucket(ctx context.Context, name string) (domain.Bucket, erro
 	b.ObjectLockEnabled = objectLock == 1
 	_ = json.Unmarshal([]byte(replicationProviderIDsJSON), &b.ReplicationProviderIDs)
 	_ = json.Unmarshal([]byte(lifecycleRulesJSON), &b.LifecycleRules)
+	if b.Placement, err = decodePlacement(placementJSON); err != nil {
+		return domain.Bucket{}, fmt.Errorf("bucket %s: %w", name, err)
+	}
 	b.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	b.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 	return b, nil
 }
 
 func (s *Store) ListBuckets(ctx context.Context) ([]domain.Bucket, error) {
-	rows, err := s.query(ctx, `SELECT name, replication_enabled, replication_provider_ids_json, versioning_enabled, trash_enabled, trash_retention_days, object_lock_enabled, default_retention_mode, default_retention_days, lifecycle_rules_json, created_at, updated_at FROM buckets ORDER BY name ASC`)
+	rows, err := s.query(ctx, `SELECT name, replication_enabled, replication_provider_ids_json, versioning_enabled, trash_enabled, trash_retention_days, object_lock_enabled, default_retention_mode, default_retention_days, lifecycle_rules_json, placement_json, created_at, updated_at FROM buckets ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1200,10 +1211,13 @@ func (s *Store) ListBuckets(ctx context.Context) ([]domain.Bucket, error) {
 		var b domain.Bucket
 		var replication, versioning, trash, objectLock int
 		var replicationProviderIDsJSON string
-		var lifecycleRulesJSON string
+		var lifecycleRulesJSON, placementJSON string
 		var created, updated string
-		if err := rows.Scan(&b.Name, &replication, &replicationProviderIDsJSON, &versioning, &trash, &b.TrashRetentionDays, &objectLock, &b.DefaultRetentionMode, &b.DefaultRetentionDays, &lifecycleRulesJSON, &created, &updated); err != nil {
+		if err := rows.Scan(&b.Name, &replication, &replicationProviderIDsJSON, &versioning, &trash, &b.TrashRetentionDays, &objectLock, &b.DefaultRetentionMode, &b.DefaultRetentionDays, &lifecycleRulesJSON, &placementJSON, &created, &updated); err != nil {
 			return nil, err
+		}
+		if b.Placement, err = decodePlacement(placementJSON); err != nil {
+			return nil, fmt.Errorf("bucket %s: %w", b.Name, err)
 		}
 		b.ReplicationEnabled = replication == 1
 		b.VersioningEnabled = versioning == 1
@@ -1307,6 +1321,26 @@ func (s *Store) ListObjectsAfter(ctx context.Context, bucket, prefix, startAfter
 }
 
 func replicaUpsert(replica domain.ObjectReplica) (string, []any) {
+	query, args := replicaInsert(replica)
+	return query + `ON CONFLICT(bucket, key, provider_account_id) DO UPDATE SET
+  remote_bucket=excluded.remote_bucket,
+  remote_key=excluded.remote_key,
+  size=excluded.size,
+  etag=excluded.etag,
+  checksum_sha256=excluded.checksum_sha256,
+  status=excluded.status,
+  error=excluded.error,
+  attempts=excluded.attempts,
+  max_attempts=excluded.max_attempts,
+  next_attempt_at=excluded.next_attempt_at,
+  generation=excluded.generation,
+  updated_at=excluded.updated_at,
+  failed_since=excluded.failed_since
+`, args
+}
+
+// replicaInsert is the insert of one replica row, without a conflict clause.
+func replicaInsert(replica domain.ObjectReplica) (string, []any) {
 	now := time.Now().UTC()
 	if replica.CreatedAt.IsZero() {
 		replica.CreatedAt = now
@@ -1321,20 +1355,6 @@ func replicaUpsert(replica domain.ObjectReplica) (string, []any) {
 	return `
 INSERT INTO object_replicas (bucket, key, provider_account_id, remote_bucket, remote_key, size, etag, checksum_sha256, status, error, attempts, max_attempts, next_attempt_at, generation, created_at, updated_at, failed_since)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(bucket, key, provider_account_id) DO UPDATE SET
-  remote_bucket=excluded.remote_bucket,
-  remote_key=excluded.remote_key,
-  size=excluded.size,
-  etag=excluded.etag,
-  checksum_sha256=excluded.checksum_sha256,
-  status=excluded.status,
-  error=excluded.error,
-  attempts=excluded.attempts,
-  max_attempts=excluded.max_attempts,
-  next_attempt_at=excluded.next_attempt_at,
-  generation=excluded.generation,
-  updated_at=excluded.updated_at,
-  failed_since=excluded.failed_since
 `, []any{replica.Bucket, replica.Key, replica.ProviderAccountID, replica.RemoteBucket, replica.RemoteKey, replica.Size, replica.ETag, replica.ChecksumSHA256, replica.Status, replica.Error, replica.Attempts, replica.MaxAttempts, replica.NextAttemptAt.Format(time.RFC3339Nano), replica.Generation, replica.CreatedAt.Format(time.RFC3339Nano), replica.UpdatedAt.Format(time.RFC3339Nano), formatOptionalTime(replica.FailedSince)}
 }
 

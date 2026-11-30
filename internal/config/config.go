@@ -149,6 +149,9 @@ type BucketConfig struct {
 	DefaultRetentionMode   *string               `yaml:"default_retention_mode,omitempty"`
 	DefaultRetentionDays   *int                  `yaml:"default_retention_days,omitempty"`
 	LifecycleRules         []LifecycleRuleConfig `yaml:"lifecycle_rules,omitempty"`
+	// Placement restricts writes to its shards and determines their copies. A
+	// bucket without it keeps the placement stored through the admin API.
+	Placement *PlacementConfig `yaml:"placement,omitempty"`
 }
 
 type LifecycleRuleConfig struct {
@@ -316,6 +319,9 @@ func (c Config) Validate() error {
 		}
 		if err := domain.CheckLifecycleRuleBounds(rules); err != nil {
 			return fmt.Errorf("bucket %q: %w", bucket.Name, err)
+		}
+		if err := c.validatePlacement(bucket); err != nil {
+			return fmt.Errorf("bucket %q placement: %w", bucket.Name, err)
 		}
 		// Rules that older releases accepted are stored already, so they only
 		// warn instead of stopping the service.

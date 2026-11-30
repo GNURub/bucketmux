@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -9,6 +12,7 @@ import (
 
 	"github.com/gnurub/bucketmux/internal/domain"
 	placement "github.com/gnurub/bucketmux/internal/router"
+	"github.com/gnurub/bucketmux/internal/store"
 )
 
 const bytesPerGiB = 1024 * 1024 * 1024
@@ -33,6 +37,8 @@ type PlacementPlan struct {
 	Bucket     string                  `json:"bucket"`
 	ObjectSize int64                   `json:"object_size"`
 	Providers  []ProviderPlacementPlan `json:"providers"`
+	// Note explains how the placement of the bucket limits the plan.
+	Note string `json:"note,omitempty"`
 }
 
 type CostOptimization struct {
@@ -40,6 +46,9 @@ type CostOptimization struct {
 	TargetProviderID       string  `json:"target_provider_id"`
 	Bytes                  int64   `json:"bytes"`
 	EstimatedMonthlySaving float64 `json:"estimated_monthly_saving"`
+	// Note warns that the target is no shard of the placement of a bucket that
+	// has data on the source.
+	Note string `json:"note,omitempty"`
 }
 
 func (s *Service) PlanPlacement(ctx context.Context, bucket string, size int64) (PlacementPlan, error) {
@@ -48,6 +57,10 @@ func (s *Service) PlanPlacement(ctx context.Context, bucket string, size int64) 
 		return PlacementPlan{}, err
 	}
 	plan := PlacementPlan{Bucket: bucket, ObjectSize: size}
+	placed, err := s.bucketPlacement(ctx, bucket)
+	if err != nil {
+		return PlacementPlan{}, err
+	}
 	for _, provider := range providers {
 		cost := floatSetting(provider.Settings, "cost_per_gb_month")
 		remaining := int64(^uint64(0) >> 1)
@@ -62,6 +75,10 @@ func (s *Service) PlanPlacement(ctx context.Context, bucket string, size int64) 
 		}
 		candidate := ProviderPlacementPlan{ProviderAccountID: provider.ID, ProviderName: provider.Name, Eligible: true, Priority: provider.Priority, UsedBytes: provider.UsedBytes, ReservedBytes: provider.ReservedBytes, CapacityBytes: provider.CapacityBytes, RemainingBytes: remaining, CostPerGiBMonth: cost, CurrentMonthlyCost: float64(provider.UsedBytes) / bytesPerGiB * cost, ProjectedMonthlyCost: float64(provider.UsedBytes+size) / bytesPerGiB * cost}
 		switch {
+		case placed != nil && !slices.Contains(placed.ShardIDs(), provider.ID):
+			candidate.Eligible, candidate.Reason = false, "not a shard of the bucket placement"
+		case placed != nil && domain.IsStagingProvider(provider):
+			candidate.Eligible, candidate.Reason = false, "provider has the staging role"
 		case !provider.Enabled:
 			candidate.Eligible, candidate.Reason = false, "provider is disabled"
 		case provider.AvailabilityStatus != "" && (provider.UnavailableUntil.IsZero() || provider.UnavailableUntil.After(time.Now().UTC())):
@@ -88,6 +105,14 @@ func (s *Service) PlanPlacement(ctx context.Context, bucket string, size int64) 
 		}
 		return left.RemainingBytes > right.RemainingBytes
 	})
+	if placed != nil {
+		plan.Note = "only the shards of the bucket placement take writes; the priority strategy picks them in this order"
+		if placed.Strategy != domain.PlacementStrategyPriority {
+			// Recommending one would send every key there.
+			plan.Note = "only the shards of the bucket placement take writes; rendezvous picks one per object key, by weight, among the eligible ones, so no single provider is recommended"
+			return plan, nil
+		}
+	}
 	for index := range plan.Providers {
 		if plan.Providers[index].Eligible {
 			plan.Providers[index].Recommended = true
@@ -95,6 +120,53 @@ func (s *Service) PlanPlacement(ctx context.Context, bucket string, size int64) 
 		}
 	}
 	return plan, nil
+}
+
+// bucketPlacement is the placement of a bucket, nil for none or for a bucket
+// that does not exist.
+func (s *Service) bucketPlacement(ctx context.Context, name string) (*domain.BucketPlacement, error) {
+	if name == "" {
+		return nil, nil
+	}
+	bucket, err := s.Store.GetBucket(ctx, name)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	return bucket.Placement, err
+}
+
+// noteOffShardTargets says which advice a placement does not allow: a bucket
+// with data on the source takes no primary on a target that is no shard of it.
+func (s *Service) noteOffShardTargets(ctx context.Context, advice []CostOptimization) error {
+	if len(advice) == 0 {
+		return nil
+	}
+	buckets, err := s.Store.ListBuckets(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(buckets, func(b domain.Bucket) bool { return b.Placement != nil }) {
+		return nil
+	}
+	usage, err := s.Store.ListProviderBucketUsage(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range advice {
+		var names []string
+		for _, bucket := range buckets {
+			hasData := slices.ContainsFunc(usage, func(u domain.ProviderBucketUsage) bool {
+				return u.Bucket == bucket.Name && u.ProviderAccountID == advice[i].SourceProviderID
+			})
+			if hasData && bucket.Placement != nil && !slices.Contains(bucket.Placement.ShardIDs(), advice[i].TargetProviderID) {
+				names = append(names, bucket.Name)
+			}
+		}
+		if len(names) > 0 {
+			advice[i].Note = fmt.Sprintf("the target is not a shard of the placement of %s: moving their objects there is refused unless the placement is changed", strings.Join(names, ", "))
+		}
+	}
+	return nil
 }
 
 func (s *Service) CostOptimizations(ctx context.Context) ([]CostOptimization, error) {
@@ -125,7 +197,7 @@ func (s *Service) CostOptimizations(ctx context.Context) ([]CostOptimization, er
 		}
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].EstimatedMonthlySaving > result[j].EstimatedMonthlySaving })
-	return result, nil
+	return result, s.noteOffShardTargets(ctx, result)
 }
 
 func floatSetting(settings map[string]string, key string) float64 {

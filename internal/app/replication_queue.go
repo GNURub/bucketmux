@@ -102,6 +102,13 @@ func (s *Service) RunObjectReplication(ctx context.Context, bucket, key, provide
 	if err != nil {
 		return s.failObjectReplica(ctx, obj, providerID, err)
 	}
+	refusal, err := s.placedCopyRefusal(ctx, obj, account)
+	if err != nil {
+		return s.failObjectReplica(ctx, obj, providerID, err)
+	}
+	if refusal != nil {
+		return s.refuseObjectReplica(ctx, obj, providerID, refusal)
+	}
 	if !takesWrites(account, time.Now()) {
 		return s.deferReplicas(ctx, row, account)
 	}
@@ -203,6 +210,8 @@ func (s *Service) deferReplicas(ctx context.Context, row domain.ObjectReplica, a
 	}
 	if takesWrites(latest, time.Now()) {
 		s.wakeReplicas(ctx, latest.ID)
+	} else if !latest.Enabled {
+		s.alertDisabledTarget(ctx, latest.ID)
 	}
 	return nil
 }
@@ -325,6 +334,25 @@ func (s *Service) failObjectReplica(ctx context.Context, obj domain.ObjectRecord
 		severity = domain.AlertSeverityWarning
 	}
 	s.recordReplicaFailure(ctx, replica, severity, cause)
+	return cause
+}
+
+// refuseObjectReplica keeps a copy that must not be made as long as the accounts
+// stay as they are. It is retried like a failure, which reads and writes nothing,
+// and raises its alert at once.
+func (s *Service) refuseObjectReplica(ctx context.Context, obj domain.ObjectRecord, providerID string, cause error) error {
+	replica, found, err := s.objectReplica(ctx, obj, providerID)
+	if err != nil || !found {
+		return cause
+	}
+	now := time.Now().UTC()
+	replica.Attempts = max(replica.Attempts, 1)
+	replica.Status = replicaStatusPending
+	replica.NextAttemptAt = now.Add(max(replicaRetryDelay(replica.Attempts), replicaPausedDeferral))
+	if replica.FailedSince.IsZero() {
+		replica.FailedSince = now
+	}
+	s.recordReplicaFailure(ctx, replica, domain.AlertSeverityWarning, cause)
 	return cause
 }
 

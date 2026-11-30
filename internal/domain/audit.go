@@ -17,6 +17,7 @@ const (
 	AuditActionMultipartAborted          = "multipart.aborted"
 	AuditActionBucketLifecycleSet        = "bucket.lifecycle_set"
 	AuditActionBucketNotificationsSet    = "bucket.notifications_set"
+	AuditActionBucketPlacementSet        = "bucket.placement_set"
 	AuditActionObjectTagsSet             = "object.tags_set"
 	AuditActionTrashRestored             = "trash.restored"
 	AuditActionTrashPurged               = "trash.purged"

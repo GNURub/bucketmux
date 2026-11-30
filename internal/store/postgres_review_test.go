@@ -59,6 +59,7 @@ func TestPostgresReviewFixesIntegration(t *testing.T) {
 	t.Run("client ETag across moves", TestMovingContentKeepsTheClientETag)
 	t.Run("bucket writers", TestNoRowIsAddedToAMissingBucket)
 	t.Run("multipart listing", TestMultipartUploadsAreListedInBoundedPages)
+	t.Run("relocation copies", TestRelocationRecordsOnlyTheMissingCopies)
 
 	t.Run("bucket updates", func(t *testing.T) {
 		s := newBindingStore(t)

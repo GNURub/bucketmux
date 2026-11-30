@@ -10,6 +10,15 @@ const (
 	AlertTypeReplicaFailed      = "replica.failed"
 	AlertTypeWASMPluginFailed   = "wasm_plugin.failed"
 	AlertTypeBlobCleanupFailed  = "blob_cleanup.failed"
+	// AlertTypePlacementTarget: a replica target of a bucket placement cannot
+	// receive copies.
+	AlertTypePlacementTarget = "placement.replica_target"
+	// AlertTypePlacementOffShard: an inventory indexed objects outside the shards
+	// of a bucket placement.
+	AlertTypePlacementOffShard = "placement.off_shard"
+	// AlertTypePlacementMissingCopies: objects were indexed on a shard without
+	// the copies that the placement asks for.
+	AlertTypePlacementMissingCopies = "placement.missing_copies"
 
 	AlertSeverityWarning  = "warning"
 	AlertSeverityCritical = "critical"

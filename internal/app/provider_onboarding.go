@@ -104,6 +104,10 @@ func (s *Service) recordProviderHealth(ctx context.Context, account domain.Provi
 		_ = s.Store.ResolveAlert(ctx, degradedKey)
 		_ = s.Store.ResolveAlert(ctx, credentialKey)
 		s.wakeReplicas(ctx, account.ID)
+		// A disabled account keeps its alerts.
+		if account.Enabled {
+			s.resolvePlacementTargetAlerts(ctx, account.ID)
+		}
 		return
 	}
 	status := "unavailable"
