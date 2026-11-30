@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/gnurub/bucketmux/internal/domain"
@@ -39,6 +40,35 @@ func (s *Store) UpdateBucket(ctx context.Context, b domain.Bucket) (bool, error)
 		settings = append(settings, b.UpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
 	return s.execOne(ctx, query, settings...)
+}
+
+// SameBucketSettings reports whether writing a and b would store the same
+// settings. The creation and update times are not settings. Empty and missing
+// lists are the same.
+func SameBucketSettings(a, b domain.Bucket) (bool, error) {
+	columns := func(b domain.Bucket) ([]any, error) {
+		if len(b.ReplicationProviderIDs) == 0 {
+			b.ReplicationProviderIDs = nil
+		}
+		if len(b.LifecycleRules) == 0 {
+			b.LifecycleRules = nil
+		}
+		row, err := bucketRow(b)
+		if err != nil {
+			return nil, err
+		}
+		// created_at and updated_at come last.
+		return row[:len(row)-2], nil
+	}
+	first, err := columns(a)
+	if err != nil {
+		return false, err
+	}
+	second, err := columns(b)
+	if err != nil {
+		return false, err
+	}
+	return slices.Equal(first, second), nil
 }
 
 // BucketLifecycleRules returns the lifecycle rules of a bucket and their stored

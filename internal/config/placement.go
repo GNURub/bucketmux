@@ -33,10 +33,10 @@ func (p *PlacementConfig) Domain() *domain.BucketPlacement {
 	return (*domain.BucketPlacement)(p).Normalized()
 }
 
-// validatePlacement checks what the file alone can tell. Providers added through
-// the admin API are not listed in it, so startup checks the placement again
-// against every stored provider.
-func (c Config) validatePlacement(bucket BucketConfig) error {
+// CheckBucketPlacement checks what the file alone can tell about the placement
+// of bucket. Providers added through the admin API are not listed in it, so
+// startup checks the placement again against every stored provider.
+func (c Config) CheckBucketPlacement(bucket BucketConfig) error {
 	placement := bucket.Placement.Domain()
 	if placement == nil {
 		return nil

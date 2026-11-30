@@ -987,13 +987,13 @@ The copy to a deleted target is marked `failed`. A healthy provider test or save
 
 `buckets placement show` lists the copies of each shard and warns about disabled or missing providers and about copy sets in one failure domain (provider setting `failure_domain`). Every instance must run a release that routes by placement: an older one ignores it when it writes.
 
-**Validation and provider changes.** A new or changed placement is refused when it names a provider that does not exist or has the setting `role: staging`, or when two copies of an object would be on one storage. This includes the first start with such a configuration file: the startup fails, so declare every provider the placement names in the same file, or add it through the admin API before adding the placement.
+**Validation and provider changes.** A new or changed placement is refused when it names a provider that does not exist or has the setting `role: staging`, or when two copies of an object would be on one storage. This includes the first start with such a configuration file: while the bucket stores no placement, the startup fails, so declare every provider the placement names in the same file, or add it through the admin API before adding the placement. A placement that is invalid by itself (its structure, or the providers declared in the file) always stops the startup.
 
 - Provider accounts can be edited afterwards. Giving the role `staging` to a provider that a placement already names, or editing accounts until they share storage, is accepted: a staging shard takes no primaries, and the copies are handled as above. `buckets placement show` reports the problem.
 - Deleting a provider that a placement names is refused (`409 provider-in-use`, naming the buckets), also after `abandon-cleanups`. Change or remove those placements first. Two instances can still race a placement change against a delete.
 - A restart with an unchanged placement that is no longer valid logs a `WARNING` and starts, so that it can be fixed through the admin API.
 
-**The configuration file is authoritative.** While a bucket has a `placement` in the file, every start applies it, also over a placement set later through the admin API or CLI. The startup logs a `WARNING` that names what is lost; update the file to keep such changes. A bucket without `placement` in the file keeps the stored one.
+**The configuration file is authoritative.** While a bucket has a `placement` in the file, every start applies it, also over a placement set later through the admin API or CLI. The startup logs a `WARNING` that names what is lost; update the file to keep such changes. The one exception: when only the stored providers make the file's placement invalid (for example, it names a provider that was deleted after the placement was changed through the admin API) and the bucket already stores a placement, the startup logs a `WARNING`, keeps the stored placement and continues. A mistyped provider ID has the same effect, so check the startup log after changing a placement in the file. A bucket without `placement` in the file keeps the stored one.
 
 ---
 

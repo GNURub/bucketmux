@@ -291,7 +291,7 @@ func TestBootstrapPlacement(t *testing.T) {
 	}
 
 	for want, bucket := range map[string]config.BucketConfig{
-		`provider "nowhere" does not exist`: {Name: "images", Placement: placementConfig(&domain.BucketPlacement{Shards: []domain.PlacementShard{{Provider: "nowhere", Weight: 1}}})},
+		`provider "nowhere" does not exist`: {Name: "unplaced", Placement: placementConfig(&domain.BucketPlacement{Shards: []domain.PlacementShard{{Provider: "nowhere", Weight: 1}}})},
 		"at least one shard":                {Name: "images", Placement: placementConfig(&domain.BucketPlacement{})},
 		"not both":                          {Name: "images", ReplicationProviderIDs: []string{"c"}, Placement: placementConfig(pairedPlacement())},
 		"bootstrap bucket other":            {Name: "other", Placement: placementConfig(&domain.BucketPlacement{Shards: []domain.PlacementShard{{Provider: "a", Weight: 2000}}})},

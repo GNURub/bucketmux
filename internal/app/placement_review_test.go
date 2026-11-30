@@ -91,10 +91,11 @@ func TestRestartingWithAnUnchangedPlacementThatProvidersNoLongerSatisfy(t *testi
 	}
 }
 
-// A new or changed placement is still refused.
-func TestStartingWithAChangedInvalidPlacementFails(t *testing.T) {
+// A placement that no bucket stores yet is still refused when the stored
+// providers cannot serve it.
+func TestStartingWithANewInvalidPlacementFails(t *testing.T) {
 	_, start := restartable(t)
-	svc, _, err := start(placementProviders(), config.BucketConfig{Name: "images", Placement: placementConfig(pairedPlacement())})
+	svc, _, err := start(placementProviders(), config.BucketConfig{Name: "images"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,10 +103,102 @@ func TestStartingWithAChangedInvalidPlacementFails(t *testing.T) {
 	if err := svc.Close(); err != nil {
 		t.Fatal(err)
 	}
-	changed := pairedPlacement()
-	changed.Strategy = domain.PlacementStrategyPriority
-	if _, _, err := start(nil, config.BucketConfig{Name: "images", Placement: placementConfig(changed)}); err == nil || !strings.Contains(err.Error(), "staging") {
-		t.Fatalf("err = %v", err)
+	for _, name := range []string{"images", "fresh"} {
+		if _, _, err := start(nil, config.BucketConfig{Name: name, Placement: placementConfig(pairedPlacement())}); err == nil || !strings.Contains(err.Error(), "staging") {
+			t.Fatalf("bucket %s: err = %v", name, err)
+		}
+	}
+}
+
+// The admin API changed the placement the file once applied, and a provider that
+// only the file still names was deleted. The admin API must come up again.
+func TestRestartKeepsTheStoredPlacementWhenStoredProvidersCannotServeTheFile(t *testing.T) {
+	withoutD := pairedPlacement()
+	withoutD.Replicas = []domain.PlacementReplicaRule{{To: []string{"c"}}}
+	for _, tt := range []struct {
+		name, warns string
+		file        func() *domain.BucketPlacement
+		mutate      func(*testing.T, *Service)
+	}{
+		{name: "deleted provider", warns: `provider "d" does not exist`, file: pairedPlacement, mutate: func(t *testing.T, svc *Service) {
+			if err := svc.DeleteProvider(t.Context(), "d"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "stored staging role", warns: "staging", file: pairedPlacement, mutate: func(t *testing.T, svc *Service) {
+			changeProvider(t, svc, "d", func(p *domain.ProviderAccount) { p.Settings["role"] = "staging" })
+		}},
+		{name: "stored shared storage", warns: "same storage", file: pairedPlacement, mutate: func(t *testing.T, svc *Service) {
+			changeProvider(t, svc, "d", func(p *domain.ProviderAccount) { p.Settings["path"] = "providers/b" })
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, start := restartable(t)
+			svc, _, err := start(placementProviders(), config.BucketConfig{Name: "images", Placement: placementConfig(pairedPlacement())})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.SetBucketPlacement(t.Context(), "images", withoutD, nil); err != nil {
+				t.Fatal(err)
+			}
+			tt.mutate(t, svc)
+			if err := svc.Close(); err != nil {
+				t.Fatal(err)
+			}
+			versioning := true
+			restarted, logged, err := start(nil, config.BucketConfig{Name: "images", VersioningEnabled: &versioning, Placement: placementConfig(tt.file())})
+			if err != nil {
+				t.Fatalf("restart refused: %v", err)
+			}
+			requirePlacement(t, restarted, "images", withoutD, "c")
+			bucket := storedBucket(t, restarted, "images")
+			if !bucket.ReplicationEnabled || !bucket.VersioningEnabled {
+				t.Fatalf("bucket = %+v", bucket)
+			}
+			for _, want := range []string{"WARNING", "keeping the stored placement", tt.warns} {
+				if !strings.Contains(logged, want) {
+					t.Fatalf("log = %q, want %q", logged, want)
+				}
+			}
+			if strings.Contains(logged, "configuration file replaces") {
+				t.Fatalf("log claims a replacement: %q", logged)
+			}
+		})
+	}
+}
+
+// A file that is wrong by itself stops the startup, stored placement or not.
+func TestAStoredPlacementDoesNotExcuseAnInvalidFile(t *testing.T) {
+	staged := placementProviders()
+	staged[3].Settings["role"] = "staging"
+	shared := placementProviders()
+	shared[3].Settings["path"] = "providers/b"
+	overweight := pairedPlacement()
+	overweight.Shards[0].Weight = 2000
+	for _, tt := range []struct {
+		name, want string
+		providers  []config.ProviderConfig
+		bucket     config.BucketConfig
+	}{
+		{name: "structure", want: "weight", bucket: config.BucketConfig{Name: "images", Placement: placementConfig(overweight)}},
+		{name: "both settings", want: "not both", bucket: config.BucketConfig{Name: "images", ReplicationProviderIDs: []string{"c"}, Placement: placementConfig(pairedPlacement())}},
+		{name: "staging in the file", want: "staging", providers: staged, bucket: config.BucketConfig{Name: "images", Placement: placementConfig(pairedPlacement())}},
+		{name: "shared storage in the file", want: "same storage", providers: shared, bucket: config.BucketConfig{Name: "images", Placement: placementConfig(pairedPlacement())}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, start := restartable(t)
+			other := onlyShard("a", "c")
+			svc, _, err := start(placementProviders(), config.BucketConfig{Name: "images", Placement: placementConfig(other)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := start(tt.providers, tt.bucket); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("err = %v, want %q", err, tt.want)
+			}
+		})
 	}
 }
 

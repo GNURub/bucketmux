@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"slices"
@@ -76,6 +77,9 @@ type Service struct {
 	// onBucketRead, set only by tests, runs between reading a bucket to save it
 	// and writing it.
 	onBucketRead func()
+	// bootstrapRetryDelay overrides how long Bootstrap waits after losing a
+	// bucket write; only tests set it.
+	bootstrapRetryDelay func(attempt int) time.Duration
 	// beforeContentCommit, set only by tests, runs between deciding the copies of
 	// content and the index commit that makes it current or moves it.
 	beforeContentCommit func()
@@ -229,17 +233,54 @@ func (s *Service) Bootstrap(ctx context.Context, cfg config.Config) error {
 		if b.Name == "" {
 			continue
 		}
-		if err := s.bootstrapBucket(ctx, b); err != nil {
+		if err := s.bootstrapBucket(ctx, cfg.Providers, b); err != nil {
 			return fmt.Errorf("bootstrap bucket %s: %w", b.Name, err)
 		}
 	}
 	return nil
 }
 
-// bootstrapBucket applies a configured bucket over the stored one. The write is
-// conditional on what was read, so that it cannot bring back settings that
-// another instance changed or removed meanwhile.
-func (s *Service) bootstrapBucket(ctx context.Context, b config.BucketConfig) error {
+// Instances that start together write the same buckets, so Bootstrap retries far
+// more often than a request, waiting longer each time. All the waits add up to
+// at most about 20 seconds.
+const (
+	maxBootstrapAttempts     = 50
+	firstBootstrapRetryDelay = 5 * time.Millisecond
+	maxBootstrapRetryDelay   = 500 * time.Millisecond
+)
+
+// bootstrapBackoff is a random wait, so that instances which lost together do
+// not collide again, below a ceiling that doubles with each lost attempt.
+func bootstrapBackoff(attempt int) time.Duration {
+	ceiling := firstBootstrapRetryDelay
+	for i := 1; i < attempt && ceiling < maxBootstrapRetryDelay; i++ {
+		ceiling *= 2
+	}
+	return rand.N(min(ceiling, maxBootstrapRetryDelay)) + 1
+}
+
+// waitBootstrapRetry waits before the retry that follows a lost attempt. It
+// returns early with the error of ctx when that ends.
+func (s *Service) waitBootstrapRetry(ctx context.Context, attempt int) error {
+	delayFor := bootstrapBackoff
+	if s.bootstrapRetryDelay != nil {
+		delayFor = s.bootstrapRetryDelay
+	}
+	timer := time.NewTimer(delayFor(attempt))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// bootstrapBucket applies a configured bucket over the stored one, and writes
+// only when that changes it. The write is conditional on what was read, so that
+// it cannot bring back settings that another instance changed or removed
+// meanwhile. fileProviders are the providers of the same configuration.
+func (s *Service) bootstrapBucket(ctx context.Context, fileProviders []config.ProviderConfig, b config.BucketConfig) error {
 	for attempt := 1; ; attempt++ {
 		bucket, err := s.Store.GetBucket(ctx, b.Name)
 		missing := errors.Is(err, store.ErrNotFound)
@@ -249,8 +290,17 @@ func (s *Service) bootstrapBucket(ctx context.Context, b config.BucketConfig) er
 		if missing {
 			bucket = domain.Bucket{Name: b.Name}
 		}
-		if err := s.applyBucketConfig(ctx, &bucket, b); err != nil {
+		// applyBucketConfig replaces the fields it changes and never edits them
+		// in place, so stored keeps what was read.
+		stored := bucket
+		if err := s.applyBucketConfig(ctx, &bucket, fileProviders, b); err != nil {
 			return err
+		}
+		if !missing {
+			unchanged, err := store.SameBucketSettings(stored, bucket)
+			if err != nil || unchanged {
+				return err
+			}
 		}
 		if s.onBucketRead != nil {
 			s.onBucketRead()
@@ -263,16 +313,19 @@ func (s *Service) bootstrapBucket(ctx context.Context, b config.BucketConfig) er
 		if err != nil || written {
 			return err
 		}
-		if attempt >= maxCommitAttempts {
+		if attempt >= maxBootstrapAttempts {
 			return fmt.Errorf("%w: the bucket kept changing", store.ErrBucketChanged)
+		}
+		if err := s.waitBootstrapRetry(ctx, attempt); err != nil {
+			return err
 		}
 	}
 }
 
 // applyBucketConfig sets on bucket what the configuration mentions.
-func (s *Service) applyBucketConfig(ctx context.Context, bucket *domain.Bucket, b config.BucketConfig) error {
+func (s *Service) applyBucketConfig(ctx context.Context, bucket *domain.Bucket, fileProviders []config.ProviderConfig, b config.BucketConfig) error {
 	persistedLock := bucket.ObjectLockEnabled
-	if err := s.bootstrapReplication(ctx, bucket, b); err != nil {
+	if err := s.bootstrapReplication(ctx, bucket, fileProviders, b); err != nil {
 		return err
 	}
 	if b.VersioningEnabled != nil {
@@ -321,19 +374,24 @@ func (s *Service) applyBucketConfig(ctx context.Context, bucket *domain.Bucket, 
 
 // bootstrapReplication applies the replication settings of a configured bucket:
 // its placement, or the legacy targets.
-func (s *Service) bootstrapReplication(ctx context.Context, bucket *domain.Bucket, b config.BucketConfig) error {
+func (s *Service) bootstrapReplication(ctx context.Context, bucket *domain.Bucket, fileProviders []config.ProviderConfig, b config.BucketConfig) error {
 	if b.Placement != nil {
 		placement := b.Placement.Domain()
 		if len(b.ReplicationProviderIDs) > 0 {
 			return fmt.Errorf("placement: set replication_provider_ids or placement, not both")
 		}
-		// Only a placement that the file introduces or changes can stop the
-		// startup. An unchanged one was valid when it was stored, and what
-		// providers did since must leave the admin API up to fix it.
+		// What stored providers did since a placement was stored must leave the
+		// admin API up to fix it. So only a file that is invalid by itself, or a
+		// bucket without a placement to fall back on, stops the startup.
 		unchanged := placement.Equal(bucket.Placement)
 		if !unchanged {
 			if err := s.validatePlacement(ctx, placement); err != nil {
-				return fmt.Errorf("placement: %w", err)
+				file := config.Config{Server: config.ServerConfig{DataDir: s.Config.Server.DataDir}, Providers: fileProviders}
+				if bucket.Placement == nil || !errors.Is(err, ErrInvalidBucketState) || file.CheckBucketPlacement(b) != nil {
+					return fmt.Errorf("placement: %w", err)
+				}
+				log.Printf("WARNING: bootstrap bucket %s: THE PLACEMENT OF THE CONFIGURATION FILE IS NOT APPLIED, keeping the stored placement: %v; update the file or fix the provider accounts", b.Name, err)
+				return nil
 			}
 		}
 		accounts, err := s.placementAccounts(ctx)

@@ -320,7 +320,7 @@ func (c Config) Validate() error {
 		if err := domain.CheckLifecycleRuleBounds(rules); err != nil {
 			return fmt.Errorf("bucket %q: %w", bucket.Name, err)
 		}
-		if err := c.validatePlacement(bucket); err != nil {
+		if err := c.CheckBucketPlacement(bucket); err != nil {
 			return fmt.Errorf("bucket %q placement: %w", bucket.Name, err)
 		}
 		// Rules that older releases accepted are stored already, so they only
