@@ -19,7 +19,7 @@ func (s *Store) CreateBucket(ctx context.Context, b domain.Bucket) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return s.execOne(ctx, bucketInsert+` ON CONFLICT(name) DO NOTHING`, args...)
+	return s.writeBucketPlacement(ctx, b.Name, b.Placement, bucketInsert+` ON CONFLICT(name) DO NOTHING`, args...)
 }
 
 // UpdateBucket changes the settings of an existing bucket and never creates one.
@@ -39,7 +39,7 @@ func (s *Store) UpdateBucket(ctx context.Context, b domain.Bucket) (bool, error)
 		query += ` AND updated_at = ?`
 		settings = append(settings, b.UpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
-	return s.execOne(ctx, query, settings...)
+	return s.writeBucketPlacement(ctx, b.Name, b.Placement, query, settings...)
 }
 
 // SameBucketSettings reports whether writing a and b would store the same

@@ -95,6 +95,8 @@ func writeProtectionError(w http.ResponseWriter, err error) {
 		writeProblem(w, http.StatusNotFound, "bucket-not-found", "bucket not found")
 	case errors.Is(err, store.ErrBucketChanged):
 		writeProblem(w, http.StatusConflict, "bucket-changed", err.Error())
+	case errors.Is(err, store.ErrPlacementProviderMissing):
+		writeProblem(w, http.StatusConflict, "placement-provider-missing", err.Error())
 	case errors.Is(err, app.ErrNoSuchUpload):
 		writeProblem(w, http.StatusNotFound, "upload-not-found", err.Error())
 	case errors.Is(err, store.ErrNotFound):

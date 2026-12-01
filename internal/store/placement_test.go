@@ -98,6 +98,7 @@ func TestPostgresUpgradeAddsAnEmptyPlacementToHeadBuckets(t *testing.T) {
 
 func assertUpgradedHeadBucket(t *testing.T, s *Store, name string) {
 	t.Helper()
+	seedProviders(t, s, "a", "b", "c")
 	bucket, err := s.GetBucket(t.Context(), name)
 	if err != nil {
 		t.Fatal(err)
@@ -228,6 +229,7 @@ func assertPlacementGuardsAndProviderUse(t *testing.T, s *Store, name string) {
 
 func assertPlacementPersistence(t *testing.T, s *Store, name string) {
 	t.Helper()
+	seedProviders(t, s, "a", "b", "c")
 	ctx := t.Context()
 	get := func() domain.Bucket {
 		t.Helper()

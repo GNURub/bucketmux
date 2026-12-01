@@ -99,7 +99,7 @@ func (s *Store) requireNoPlacementUse(ctx context.Context, tx *sql.Tx, providerI
 			_ = rows.Close()
 			return fmt.Errorf("bucket %s: %w", name, err)
 		}
-		if slices.Contains(placement.ShardIDs(), providerID) || slices.Contains(placement.ReplicaProviders(), providerID) {
+		if slices.Contains(placementProviders(placement), providerID) {
 			names = append(names, strconv.Quote(name))
 		}
 	}
@@ -110,6 +110,75 @@ func (s *Store) requireNoPlacementUse(ctx context.Context, tx *sql.Tx, providerI
 		return fmt.Errorf("%w: the placement of bucket(s) %s names it; change or remove that placement first", ErrProviderInUse, strings.Join(names, ", "))
 	}
 	return nil
+}
+
+// ErrPlacementProviderMissing reports a bucket write that would start to name a
+// provider that does not exist, so nothing was written.
+var ErrPlacementProviderMissing = errors.New("a provider of the bucket placement does not exist")
+
+// writeBucketPlacement is execOne for a write that stores placement on a bucket.
+// The providers it newly names must still exist when it commits, because
+// DeleteProvider only sees the placements already stored. Those the bucket
+// already names are not checked, so that a stored placement stays writable.
+func (s *Store) writeBucketPlacement(ctx context.Context, bucket string, placement *domain.BucketPlacement, query string, args ...any) (bool, error) {
+	if placement == nil {
+		return s.execOne(ctx, query, args...)
+	}
+	var written bool
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		written = false
+		// The bucket row is locked before the provider rows, in the order of an
+		// object commit, which would otherwise deadlock with this write.
+		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE buckets SET updated_at = updated_at WHERE name = ?`), bucket); err != nil {
+			return err
+		}
+		var encoded string
+		err := tx.QueryRowContext(ctx, s.rebind(`SELECT placement_json FROM buckets WHERE name = ?`), bucket).Scan(&encoded)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		stored, err := decodePlacement(encoded)
+		if err != nil {
+			return fmt.Errorf("bucket %s: %w", bucket, err)
+		}
+		result, err := tx.ExecContext(ctx, s.rebind(query), args...)
+		if err != nil {
+			return err
+		}
+		// A write that does not apply names nothing: its caller reads again.
+		if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+			return err
+		}
+		for _, id := range placementProviders(placement) {
+			if slices.Contains(placementProviders(stored), id) {
+				continue
+			}
+			// The row lock serialises with DeleteProvider.
+			locked, err := tx.ExecContext(ctx, s.rebind(`UPDATE provider_accounts SET updated_at = updated_at WHERE id = ?`), id)
+			if err != nil {
+				return err
+			}
+			if rows, err := locked.RowsAffected(); err != nil {
+				return err
+			} else if rows == 0 {
+				return fmt.Errorf("%w: %s", ErrPlacementProviderMissing, strconv.Quote(id))
+			}
+		}
+		written = true
+		return nil
+	})
+	return written && err == nil, err
+}
+
+// placementProviders lists every provider placement names, in a stable order so
+// that concurrent writers lock them alike.
+func placementProviders(placement *domain.BucketPlacement) []string {
+	if placement == nil {
+		return nil
+	}
+	ids := append(placement.ShardIDs(), placement.ReplicaProviders()...)
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // StoredPlacement is the placement of a bucket and its replication targets, as
@@ -150,6 +219,6 @@ func (s *Store) UpdateBucketPlacement(ctx context.Context, name string, placemen
 	if err != nil {
 		return false, fmt.Errorf("encode bucket replication providers: %w", err)
 	}
-	return s.execOne(ctx, `UPDATE buckets SET placement_json = ?, replication_provider_ids_json = ?, replication_enabled = ?, updated_at = ? WHERE name = ? AND placement_json = ? AND replication_provider_ids_json = ?`,
+	return s.writeBucketPlacement(ctx, name, placement, `UPDATE buckets SET placement_json = ?, replication_provider_ids_json = ?, replication_enabled = ?, updated_at = ? WHERE name = ? AND placement_json = ? AND replication_provider_ids_json = ?`,
 		encoded, string(encodedTargets), boolToInt(len(targets) > 0), time.Now().UTC().Format(time.RFC3339Nano), name, previous.placementJSON, previous.targetsJSON)
 }

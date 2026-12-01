@@ -1312,7 +1312,7 @@ func (h *Handler) buckets(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case errors.Is(err, app.ErrInvalidBucketState):
 				status = http.StatusBadRequest
-			case errors.Is(err, store.ErrBucketChanged):
+			case errors.Is(err, store.ErrBucketChanged), errors.Is(err, store.ErrPlacementProviderMissing):
 				status = http.StatusConflict
 			case errors.Is(err, store.ErrNoSuchBucket):
 				status = http.StatusNotFound
