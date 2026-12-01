@@ -409,12 +409,19 @@ func (s *Service) bootstrapReplication(ctx context.Context, bucket *domain.Bucke
 		}
 		targets := placement.ReplicaProviders()
 		replaced := domain.Bucket{Placement: bucket.Placement, ReplicationProviderIDs: bucket.ReplicationProviderIDs}
-		if losses := domain.ProtectionLosses(replaced, domain.Bucket{Placement: placement, ReplicationProviderIDs: targets}); len(losses) > 0 {
+		losses := domain.ProtectionLosses(replaced, domain.Bucket{Placement: placement, ReplicationProviderIDs: targets})
+		// A new strategy or weight loses no protection, but still undoes what
+		// the store has.
+		if rewrites := bucket.Placement != nil && !unchanged; rewrites || len(losses) > 0 {
 			what := "replication targets"
 			if bucket.Placement != nil {
 				what = "placement"
 			}
-			log.Printf("WARNING: bootstrap bucket %s: the configuration file replaces the stored %s and is authoritative, also over changes made through the admin API or CLI; update the file to keep them. Lost: %s", b.Name, what, strings.Join(losses, "; "))
+			lost := ""
+			if len(losses) > 0 {
+				lost = ". Lost: " + strings.Join(losses, "; ")
+			}
+			log.Printf("WARNING: bootstrap bucket %s: the configuration file replaces the stored %s and is authoritative, also over changes made through the admin API or CLI; update the file to keep them%s", b.Name, what, lost)
 		}
 		bucket.Placement, bucket.ReplicationProviderIDs, bucket.ReplicationEnabled = placement, targets, len(targets) > 0
 		for _, warning := range domain.PlacementWarnings(placement, accounts, s.Config.Server.DataDir) {

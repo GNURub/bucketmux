@@ -768,3 +768,43 @@ func TestARepairFollowsAPlacementChangedBeforeItsCommit(t *testing.T) {
 	assertContent(t, svc, "images", r2Key, "content")
 	requireTargets(t, svc, r2Key, "r2-b", "s3-b")
 }
+
+// A strategy or weight change loses no protection, but the file still undoes it:
+// the startup must say so.
+func TestRestartWarnsWhenTheFileUndoesAStrategyOrWeightChange(t *testing.T) {
+	for name, change := range map[string]func(*domain.BucketPlacement){
+		"strategy": func(p *domain.BucketPlacement) { p.Strategy = domain.PlacementStrategyPriority },
+		"weight":   func(p *domain.BucketPlacement) { p.Shards[0].Weight = 5 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, start := restartable(t)
+			bucket := config.BucketConfig{Name: "images", Placement: placementConfig(pairedPlacement())}
+			svc, _, err := start(placementProviders(), bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edited := pairedPlacement()
+			change(edited)
+			if _, err := svc.SetBucketPlacement(t.Context(), "images", edited, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Close(); err != nil {
+				t.Fatal(err)
+			}
+			restarted, logged, err := start(placementProviders(), bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requirePlacement(t, restarted, "images", pairedPlacement(), "c", "d")
+			if !strings.Contains(logged, "WARNING: bootstrap bucket images: the configuration file replaces the stored placement") {
+				t.Fatalf("log = %q, want a warning that the file replaces the stored placement", logged)
+			}
+			if err := restarted.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, logged, err = start(placementProviders(), bucket); err != nil || strings.Contains(logged, "replaces the stored") {
+				t.Fatalf("unchanged restart: err = %v, log = %q", err, logged)
+			}
+		})
+	}
+}

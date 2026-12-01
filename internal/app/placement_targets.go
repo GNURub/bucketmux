@@ -240,7 +240,7 @@ func (s *Service) stillShared(ctx context.Context, check *sharedStorageCheck, ta
 }
 
 // alertDisabledTarget says that a placement misses copies because one of its
-// targets is disabled. Other disabled targets wait silently, as before.
+// targets is disabled. The disabled targets of other buckets raise no alert.
 func (s *Service) alertDisabledTarget(ctx context.Context, providerID string) {
 	buckets, err := s.Store.ListBuckets(ctx)
 	if err != nil {
