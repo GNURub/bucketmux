@@ -37,11 +37,11 @@ func (a *LocalAdapter) Put(ctx context.Context, account domain.ProviderAccount, 
 		return domain.StoredObject{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return domain.StoredObject{}, fmt.Errorf("create local object dir: %w", err)
+		return domain.StoredObject{}, localWriteError("create local object dir", err)
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".bucketmux-upload-*.tmp")
 	if err != nil {
-		return domain.StoredObject{}, fmt.Errorf("create local object temp file: %w", err)
+		return domain.StoredObject{}, localWriteError("create local object temp file", err)
 	}
 	tempPath := file.Name()
 	committed := false
@@ -54,19 +54,22 @@ func (a *LocalAdapter) Put(ctx context.Context, account domain.ProviderAccount, 
 	hash := sha256.New()
 	written, err := io.Copy(file, io.TeeReader(body, hash))
 	if err != nil {
-		if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) {
-			return domain.StoredObject{}, &Error{Op: "put local object", Kind: FailureQuota, Err: err}
+		// The copy also reads the body, whose failures say nothing about this
+		// storage.
+		var failed *os.PathError
+		if (errors.As(err, &failed) && failed.Path == tempPath) || isNoSpace(err) {
+			return domain.StoredObject{}, localWriteError("write local object", err)
 		}
 		return domain.StoredObject{}, fmt.Errorf("write local object: %w", err)
 	}
 	if err := file.Sync(); err != nil {
-		return domain.StoredObject{}, fmt.Errorf("sync local object: %w", err)
+		return domain.StoredObject{}, localWriteError("sync local object", err)
 	}
 	if err := file.Close(); err != nil {
-		return domain.StoredObject{}, fmt.Errorf("close local object: %w", err)
+		return domain.StoredObject{}, localWriteError("close local object", err)
 	}
 	if err := os.Rename(tempPath, path); err != nil {
-		return domain.StoredObject{}, fmt.Errorf("commit local object: %w", err)
+		return domain.StoredObject{}, localWriteError("commit local object", err)
 	}
 	committed = true
 	checksum := hex.EncodeToString(hash.Sum(nil))
@@ -99,11 +102,12 @@ func (a *LocalAdapter) PutPrepared(ctx context.Context, account domain.ProviderA
 		return domain.StoredObject{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return domain.StoredObject{}, fmt.Errorf("create local object dir: %w", err)
+		return domain.StoredObject{}, localWriteError("create local object dir", err)
 	}
+	// The prepared file may be on another disk than this storage.
 	if err := upload.File.Sync(); err != nil {
-		if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) {
-			return domain.StoredObject{}, &Error{Op: "sync prepared local object", Kind: FailureQuota, Err: err}
+		if isNoSpace(err) {
+			return domain.StoredObject{}, localWriteError("sync prepared local object", err)
 		}
 		return domain.StoredObject{}, fmt.Errorf("sync prepared local object: %w", err)
 	}
@@ -114,10 +118,7 @@ func (a *LocalAdapter) PutPrepared(ctx context.Context, account domain.ProviderA
 			}
 			return a.Put(ctx, account, input, upload.File)
 		}
-		if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) {
-			return domain.StoredObject{}, &Error{Op: "commit prepared local object", Kind: FailureQuota, Err: err}
-		}
-		return domain.StoredObject{}, fmt.Errorf("commit prepared local object: %w", err)
+		return domain.StoredObject{}, localWriteError("commit prepared local object", err)
 	}
 	contentType := input.ContentType
 	if contentType == "" {
@@ -132,6 +133,26 @@ func (a *LocalAdapter) PutPrepared(ctx context.Context, account domain.ProviderA
 		ETag:              `"` + upload.ChecksumSHA256 + `"`,
 		ChecksumSHA256:    upload.ChecksumSHA256,
 	}, nil
+}
+
+func isNoSpace(err error) bool {
+	return errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)
+}
+
+// localStorageErrors say that the storage cannot take writes, whatever the
+// object. Other errors, such as a name that is too long, stay unclassified.
+var localStorageErrors = []error{unix.EACCES, unix.EPERM, unix.EROFS, unix.EIO, unix.ENODEV, unix.ENXIO, unix.ENOTCONN, unix.ESTALE, unix.ENOTDIR}
+
+// localWriteError classifies a failed write to the storage of an account, so
+// that the service can pause it and write elsewhere.
+func localWriteError(op string, err error) error {
+	if isNoSpace(err) {
+		return &Error{Op: op, Kind: FailureQuota, Err: err}
+	}
+	if slices.ContainsFunc(localStorageErrors, func(target error) bool { return errors.Is(err, target) }) {
+		return &Error{Op: op, Kind: FailureUnavailable, Err: err}
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }
 
 func (a *LocalAdapter) Quota(_ context.Context, account domain.ProviderAccount) (int64, int64, string, error) {
