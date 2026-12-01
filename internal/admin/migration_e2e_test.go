@@ -519,7 +519,8 @@ func runMigrationsThroughAdminUI(t *testing.T, cli, baseURL string, cases []migr
 			await page.locator('#migration-source-provider').selectOption(scenario.source)
 			await page.locator('#migration-target-provider').selectOption(scenario.target)
 			await page.locator('#migration-mode').selectOption(scenario.mode)
-			await page.locator('#migration-confirm').fill(scenario.mode === 'move' ? 'Migrate permanently' : '')
+			// The confirmation field only shows for a move.
+			if (scenario.mode === 'move') await page.locator('#migration-confirm').fill('Migrate permanently')
 			await page.locator('#migration-submit').click()
 			await page.waitForFunction((key) => {
 				const normalized = key.replace(/^\/+|\/+$/g, '')
@@ -610,7 +611,8 @@ func runAdvancedAdminControlsUI(t *testing.T, cli, baseURL, readableKey, readabl
 		await bucketForm.locator('input[name="versioning_enabled"]').check()
 		await bucketForm.locator('input[name="trash_enabled"]').check()
 		await bucketForm.locator('input[name="trash_retention_days"]').fill('30')
-		await Promise.all([page.waitForURL('**/admin'), bucketForm.locator('button[type="submit"]').click()])
+		// The form saves through fetch and then reloads the page.
+		await Promise.all([page.waitForEvent('load'), bucketForm.locator('button[type="submit"]').click()])
 		if (!(await page.locator('#buckets-card').innerText()).includes('versioned')) throw new Error('bucket protection did not render after save')
 	}`, scenario)
 	runMigrationPlaywrightCLI(t, cli, session, workDir, "run-code", code)

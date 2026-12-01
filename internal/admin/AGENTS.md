@@ -29,7 +29,7 @@
 | `POST` | `/admin/providers/{id}/delete` | Provider form delete. |
 | `POST` | `/admin/hooks` | Hook form create/update. |
 | `POST` | `/admin/hooks/{id}/delete` | Hook form delete. |
-| `POST` | `/admin/buckets` | Bucket form create/update. |
+| `POST` | `/admin/buckets` | Bucket form create/update. Refuses `409` with `losses` until `confirm_losses=on` when `BucketReplacementRisks` is not empty, and `409` when `if_updated_at` is stale. |
 | `POST` | `/admin/upload` | Multipart form object upload. |
 | `GET,POST` | `/admin/api/providers` | Provider JSON list/create/update. |
 | `DELETE` | `/admin/api/providers/{id}` | Provider JSON delete. |
@@ -39,7 +39,7 @@
 | `GET` | `/admin/api/hook-deliveries` | Delivery history. |
 | `GET,POST` | `/admin/api/buckets` | Bucket list/create/update. |
 | `DELETE` | `/admin/api/buckets/{name}` | Delete an empty bucket; `409` otherwise; audited. |
-| `GET,PUT,DELETE` | `/admin/api/buckets/{name}/placement` | Placement; PUT needs `placement` (`null` removes), optional `expected` and `expected_replication_provider_ids` (`409`). Writes route by it. |
+| `GET,PUT,DELETE` | `/admin/api/buckets/{name}/placement` | Placement; PUT needs `placement` (`null` removes), optional `expected` and `expected_replication_provider_ids` (`409`). `dry_run` returns `losses` and writes nothing. Writes route by it. |
 | `GET` | `/admin/api/usage` | Provider/bucket usage. |
 | `GET` | `/admin/api/provider-health` | Provider health. |
 | `GET` | `/admin/api/objects` | Object browser JSON. |
@@ -71,6 +71,9 @@
 - Presign default expiry is 900 seconds; accepted range is `1..604800`.
 - Public presign base URL prefers `server.public_base_url`, then forwarded headers, then request host.
 - Empty provider secret/hook header inputs preserve existing encrypted values.
+- The provider form owns only the settings in `providerFormFields`; it keeps the others, which `settings_extra` (`key=value` lines, `key=` removes) changes.
+- Admin responses replace the server's `Referrer-Policy: no-referrer` with `same-origin`. Under `no-referrer`, browsers post native forms with `Origin: null`, and over plain HTTP off loopback they send no Fetch Metadata either; `sameOriginRequest` keeps refusing `null`.
+- Edit buttons (`data-edit-provider|bucket|hook|credential`, `data-placement-bucket`) load records from the JSON APIs; the placement dialog asks for a `dry_run` before saving and sends `expected`.
 
 ## ANTI-PATTERNS
 

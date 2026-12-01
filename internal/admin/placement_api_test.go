@@ -182,7 +182,7 @@ func TestAdminBucketWritersKeepThePlacement(t *testing.T) {
 	// The form of the admin UI, which has no field for a placement.
 	for _, form := range []url.Values{
 		{"name": {"placed"}, "versioning_enabled": {"on"}},
-		{"name": {"placed"}, "replication_provider_ids": {"d", "c"}},
+		{"name": {"placed"}, "versioning_enabled": {"on"}, "replication_provider_ids": {"d", "c"}},
 	} {
 		if response := postBucketForm(t, api.handler, form); response.Code != http.StatusSeeOther {
 			t.Fatalf("form: %d %s", response.Code, response.Body.String())

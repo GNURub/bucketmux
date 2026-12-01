@@ -23,6 +23,7 @@ func (h *Handler) bucketPlacement(w http.ResponseWriter, r *http.Request, name s
 			Placement                      json.RawMessage `json:"placement"`
 			Expected                       json.RawMessage `json:"expected"`
 			ExpectedReplicationProviderIDs *[]string       `json:"expected_replication_provider_ids"`
+			DryRun                         bool            `json:"dry_run"`
 		}
 		if !decodeStrictJSON(w, r, &request) {
 			return
@@ -34,6 +35,10 @@ func (h *Handler) bucketPlacement(w http.ResponseWriter, r *http.Request, name s
 		var placement *domain.BucketPlacement
 		if err := json.Unmarshal(request.Placement, &placement); err != nil {
 			writeProblem(w, http.StatusBadRequest, "invalid-placement", err.Error())
+			return
+		}
+		if request.DryRun {
+			h.placementLosses(w, r, name, placement)
 			return
 		}
 		expected := &app.PlacementExpectation{ReplicationProviderIDs: request.ExpectedReplicationProviderIDs}
@@ -57,6 +62,31 @@ func (h *Handler) bucketPlacement(w http.ResponseWriter, r *http.Request, name s
 		return
 	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+// placementLosses reports what replacing the placement of a bucket with next,
+// nil to remove it, would lose, and writes nothing.
+func (h *Handler) placementLosses(w http.ResponseWriter, r *http.Request, name string, next *domain.BucketPlacement) {
+	report, err := h.svc.BucketPlacementReport(r.Context(), name)
+	if err != nil {
+		writeProtectionError(w, err)
+		return
+	}
+	before := domain.Bucket{Placement: report.Placement, ReplicationProviderIDs: report.ReplicationProviderIDs}
+	// Removing a placement keeps the replication targets.
+	after := domain.Bucket{Placement: next.Normalized(), ReplicationProviderIDs: report.ReplicationProviderIDs}
+	if next != nil {
+		if err := after.Placement.Validate(); err != nil {
+			writeProblem(w, http.StatusBadRequest, "invalid-placement", err.Error())
+			return
+		}
+		after.ReplicationProviderIDs = after.Placement.ReplicaProviders()
+	}
+	losses := domain.ProtectionLosses(before, after)
+	if losses == nil {
+		losses = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"losses": losses})
 }
 
 func (h *Handler) setBucketPlacement(w http.ResponseWriter, r *http.Request, name string, placement *domain.BucketPlacement, expected *app.PlacementExpectation) bool {

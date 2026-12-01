@@ -27,7 +27,7 @@ Object storage providers are cheap, but real projects often end up with several 
 - Vercel Blob
 - local disk storage
 
-BucketMux gives applications a single S3-like endpoint and handles placement, routing, admin operations, provider health, webhooks, replication targets and presigned access behind the scenes.
+BucketMux gives applications a single S3-like endpoint and handles placement, routing, admin operations, provider health, webhooks, replication targets and presigned access behind the scenes. A single provider is enough; with several, a bucket can [shard its objects across accounts, replicate them, or both](#bucket-placement).
 
 ```text
 Application / SDK / Browser Upload
@@ -101,7 +101,7 @@ On upload, BucketMux:
 3. chooses the lowest priority value,
 4. breaks ties by available free capacity,
 5. atomically reserves capacity in Turso or Postgres,
-6. retries the complete body on another account when the provider reports exhausted quota, throttling, invalid credentials or an outage. Writes then avoid the failed account for the provider's `Retry-After`, or for one minute (throttling), five minutes (refused credentials or permission) or 30 seconds (outage). An exhausted quota lasts until usage is reconciled, and a failed provider health test until a later one succeeds,
+6. retries the complete body on another account when the provider reports exhausted quota, throttling, invalid credentials or an outage. Writes then avoid the failed account for the provider's `Retry-After`, or for one minute (throttling), five minutes (refused credentials or permission) or 30 seconds (outage). An exhausted quota lasts until usage is reconciled, and a failed provider health test until a later one succeeds. For a `local` provider, a directory that cannot be written (permissions, a read-only or disconnected filesystem, an I/O error, a file where a directory is expected) counts as an outage (30 seconds, also for permission errors), and a full disk or disk quota as exhausted quota,
 7. commits measured usage and stores the object location in the index.
 
 Reads are transparent because BucketMux knows where every object landed.
@@ -125,11 +125,12 @@ source instead of presenting an estimate as a provider guarantee.
 
 The optional embedded admin can be disabled completely. When enabled, it provides:
 
-- provider CRUD
+- provider CRUD; editing loads the stored account, never its secret, and keeps every setting the form has no field for (the "Additional settings" field shows and changes the others, such as `failure_domain` or `role`)
 - searchable provider onboarding with credential and capability validation before enablement
 - encrypted provider credentials
-- bucket CRUD
-- per-bucket replication provider selection
+- bucket CRUD; saving a bucket that would lose protection (versioning, trash, retention, a replication target, a lifecycle rule) or add an irreversible COMPLIANCE default or an expiring rule lists what changes and needs a confirmation, and a form opened before another change is refused
+- per-bucket replication provider selection and [placement](#bucket-placement) editing (shards, weights, strategy and replica rules), with the same confirmation
+- hook and scoped key editing
 - upload object dialog
 - object browser
 - public presigned URL generation
@@ -437,6 +438,9 @@ Common environment variables:
 | `REDIS_DB` | Redis database number. |
 | `REDIS_KEY_PREFIX` | Prefix for Redis worker lease keys. |
 | `REDIS_LEASE_TTL_SECONDS` | Lease TTL for Redis worker coordination. |
+| `WASM_PLUGINS_ENABLED` | Enable [WASM processing](docs/wasm-plugins.md) (`wasm_plugins.enabled`). Enabled by default. |
+| `WASM_PLUGIN_MAX_MODULE_BYTES`, `WASM_PLUGIN_DEFAULT_*` | The other `wasm_plugins` limits; see [`config.example.yaml`](./config.example.yaml). |
+| `VECTOR_SEARCH_*` | The `store.vector_search` settings; see [the WASM guide](docs/wasm-plugins.md). |
 
 ---
 
@@ -951,7 +955,7 @@ Pairing each shard with its own copy target keeps two copies instead:
         - {from: [s3-a], to: [s3-b]}
 ```
 
-A rule without `from` covers all shards, so its targets may not be shards. Rules are never chained. A placement and `replication_provider_ids` are exclusive: while a placement is set, that field mirrors the union of all `to` lists. Set it in the configuration file, with `bucketmux admin buckets placement set`, or through `/admin/api/buckets/{name}/placement`; only the last two remove it.
+A rule without `from` covers all shards, so its targets may not be shards. Rules are never chained. A placement and `replication_provider_ids` are exclusive: while a placement is set, that field mirrors the union of all `to` lists. Set it in the configuration file, in the admin UI (**Placement** on a bucket), with `bucketmux admin buckets placement set`, or through `/admin/api/buckets/{name}/placement`; only the last three remove it.
 
 **Choosing the primary.** Writes (uploads, multipart completion, copies, POST forms, admin uploads and plugin outputs) never place a primary outside the shards.
 
@@ -990,7 +994,7 @@ The copy to a deleted target is marked `failed`. A healthy provider test or save
 **Validation and provider changes.** A new or changed placement is refused when it names a provider that does not exist or has the setting `role: staging`, or when two copies of an object would be on one storage. This includes the first start with such a configuration file: while the bucket stores no placement, the startup fails, so declare every provider the placement names in the same file, or add it through the admin API before adding the placement. A placement that is invalid by itself (its structure, or the providers declared in the file) always stops the startup.
 
 - Provider accounts can be edited afterwards. Giving the role `staging` to a provider that a placement already names, or editing accounts until they share storage, is accepted: a staging shard takes no primaries, and the copies are handled as above. `buckets placement show` reports the problem.
-- Deleting a provider that a placement names is refused (`409 provider-in-use`, naming the buckets), also after `abandon-cleanups`. Change or remove those placements first. Two instances can still race a placement change against a delete.
+- Deleting a provider that a placement names is refused (`409 provider-in-use`, naming the buckets), also after `abandon-cleanups`. Change or remove those placements first. This holds when a placement change and a delete run at the same time, also on different instances: if the delete wins, a write that would start naming that provider is refused with `409` and changes nothing.
 - A restart with an unchanged placement that is no longer valid logs a `WARNING` and starts, so that it can be fixed through the admin API.
 
 **The configuration file is authoritative.** While a bucket has a `placement` in the file, every start applies it, also over a placement set later through the admin API or CLI. When that replaces a different stored placement, the startup logs a `WARNING` that also names any protection lost; update the file to keep such changes. The one exception: when only the stored providers make the file's placement invalid (for example, it names a provider that was deleted after the placement was changed through the admin API) and the bucket already stores a placement, the startup logs a `WARNING`, keeps the stored placement and continues. A mistyped provider ID has the same effect, so check the startup log after changing a placement in the file. A bucket without `placement` in the file keeps the stored one.
@@ -1041,6 +1045,7 @@ Useful endpoints:
 | `GET /admin/api/buckets` | List buckets. |
 | `POST /admin/api/buckets` | Create or update bucket. |
 | `DELETE /admin/api/buckets/{name}` | Delete an empty bucket (`409` otherwise). |
+| `GET, PUT, DELETE /admin/api/buckets/{name}/placement` | Read, replace or remove the [placement](#bucket-placement). `PUT` takes `placement` (`null` removes it) and optionally `expected` and `expected_replication_provider_ids`, answering `409` if the stored ones differ. With `"dry_run": true` it writes nothing and answers `{"losses":[...]}`, the protection the change would remove. |
 | `GET, PUT /admin/api/buckets/{name}/lifecycle` | Read or replace the lifecycle rules (`{"rules":[...]}`; an empty list removes them). With `expected_rules`, answers `409` if the bucket no longer has those. |
 | `GET, PUT, DELETE /admin/api/buckets/{name}/notifications` | Read, replace or remove event notifications (`{"notifications":[{"id","hook_id","events","prefix","suffix"}]}`; events are `object.created` and `object.deleted`). An `id` is listed once per distinct hook and filters. |
 | `GET, PUT, DELETE /admin/api/object-tags` | Read, replace or remove the tags of an object or version, within the S3 limits. |
@@ -1145,7 +1150,7 @@ bucketmux admin objects delete --bucket images --key demo.txt --confirm "Delete 
 | Area | Commands |
 | --- | --- |
 | Providers | `providers list\|add\|edit\|delete\|test\|reconcile\|discover\|abandon-cleanups` |
-| Buckets | `buckets list\|create\|edit\|delete`, `buckets lifecycle get\|add\|set\|remove\|clear`, `buckets notifications get\|set\|clear` |
+| Buckets | `buckets list\|create\|edit\|delete`, `buckets placement show\|set\|remove`, `buckets lifecycle get\|add\|set\|remove\|clear`, `buckets notifications get\|set\|clear` |
 | Objects | `objects list\|upload\|download\|presign\|delete\|repair\|tags\|set-tags\|delete-tags` |
 | Versions and Object Lock | `objects versions\|delete-version\|retention\|set-retention\|legal-hold\|set-legal-hold` |
 | Multipart and trash | `multipart list\|abort`, `trash list\|restore\|purge` |
@@ -1187,13 +1192,15 @@ bucketmux admin credentials create --name ci --role read-only --bucket-pattern i
 | `objects set-retention --bypass-governance` | `--confirm "Delete permanently"` |
 | `trash purge` | `--confirm "Purge permanently"` |
 | `migrations create --mode move` | `--confirm "Migrate permanently"` |
-| `providers delete`, `providers abandon-cleanups`, `buckets delete`, `credentials delete\|rotate`, `hooks delete`, `plugins delete`, `lifecycle run`, `buckets lifecycle remove\|clear`, `objects set-legal-hold --status off` | `--yes` |
+| `providers delete`, `providers abandon-cleanups`, `buckets delete`, `credentials delete\|rotate`, `hooks delete`, `plugins delete`, `lifecycle run`, `buckets lifecycle remove\|clear`, `buckets placement remove`, `objects set-legal-hold --status off` | `--yes` |
 
 These also require `--yes`, and the error says what would happen:
 
 - `buckets create`, `buckets edit`, `buckets lifecycle add|set` and `apply`, when
   they disable versioning or trash, shorten trash retention, shorten or remove
-  default retention (or leave COMPLIANCE), drop a replication target, remove or
+  default retention (or leave COMPLIANCE), drop a replication target, remove a
+  placement or one of its shards, stop copying the objects of a shard to a
+  target (also with `buckets placement set` and `remove`), remove or
   change a lifecycle rule, add or change an **enabled** rule that expires objects
   or purges trash (an empty prefix covers the whole bucket), or set or lengthen a
   COMPLIANCE default retention.

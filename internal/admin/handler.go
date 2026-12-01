@@ -1,12 +1,12 @@
 package admin
 
 import (
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -36,6 +36,9 @@ func NewHandler(svc *app.Service) *Handler {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// Under no-referrer the forms of the admin page arrive as "Origin: null",
+	// which sameOriginRequest refuses. Other sites still receive no referrer.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	path := strings.TrimPrefix(r.URL.Path, "/admin")
 	if h.oidc != nil && h.oidc.enabled() {
 		switch path {
@@ -332,7 +335,7 @@ func (h *Handler) index(w http.ResponseWriter, r *http.Request, message string) 
 		providerNames[account.ID] = account.Name
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = indexTemplate.Execute(w, adminPageData{Providers: providers, ProviderBrands: providerBrands, ProviderNames: providerNames, Buckets: buckets, Usage: usage, Hooks: hooks, HookDeliveries: deliveries, ProviderHealth: health, MigrationJobs: migrations, AuditEvents: auditEvents, AccessCredentials: accessCredentials, InventoryJobs: inventoryJobs, RepairJobs: repairJobs, TrashObjects: trashObjects, CostOptimizations: costOptimizations, ProviderPresets: providerCatalog, ProviderQuotas: providerQuotas, Alerts: alerts, WASMPlugins: wasmPlugins, WASMPluginJobs: wasmPluginJobs, OIDCEnabled: h.svc.Config.Admin.OIDC.Enabled, TotalBytes: totalUsageBytes(usage), Message: message})
+	_ = indexTemplate.Execute(w, adminPageData{Providers: providers, ProviderBrands: providerBrands, ProviderNames: providerNames, Buckets: buckets, Usage: usage, Hooks: hooks, HookDeliveries: deliveries, ProviderHealth: health, MigrationJobs: migrations, AuditEvents: auditEvents, AccessCredentials: accessCredentials, InventoryJobs: inventoryJobs, RepairJobs: repairJobs, TrashObjects: trashObjects, CostOptimizations: costOptimizations, ProviderPresets: providerCatalog, ProviderQuotas: providerQuotas, Alerts: alerts, WASMPlugins: wasmPlugins, WASMPluginJobs: wasmPluginJobs, OIDCEnabled: h.svc.Config.Admin.OIDC.Enabled, TotalBytes: totalUsageBytes(usage), PublicBaseURL: h.adminPublicBaseURL(r), Message: message})
 }
 
 func (h *Handler) providerCatalog(w http.ResponseWriter, r *http.Request) {
@@ -418,36 +421,16 @@ func (h *Handler) createProviderFromForm(w http.ResponseWriter, r *http.Request)
 	}
 	capacity, _ := strconv.ParseInt(r.FormValue("capacity_bytes"), 10, 64)
 	priority, _ := strconv.Atoi(defaultString(r.FormValue("priority"), "100"))
-	settings := map[string]string{}
-	if path := strings.TrimSpace(r.FormValue("settings_path")); path != "" {
-		settings["path"] = path
+	// Saving without the stored settings would drop them.
+	existing, err := h.svc.Store.GetProvider(r.Context(), strings.TrimSpace(r.FormValue("id")))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		h.index(w, r, "Could not save provider: "+err.Error())
+		return
 	}
-	if cloudName := strings.TrimSpace(r.FormValue("settings_cloud_name")); cloudName != "" {
-		settings["cloud_name"] = cloudName
-	}
-	if access := strings.TrimSpace(r.FormValue("settings_vercel_access")); access != "" {
-		settings["access"] = access
-	}
-	if storeID := strings.TrimSpace(r.FormValue("settings_vercel_store_id")); storeID != "" {
-		settings["store_id"] = storeID
-	}
-	if cost := strings.TrimSpace(r.FormValue("settings_cost_per_gb_month")); cost != "" {
-		settings["cost_per_gb_month"] = cost
-	}
-	if maxObjectSize := strings.TrimSpace(r.FormValue("settings_max_object_size_bytes")); maxObjectSize != "" {
-		settings["max_object_size_bytes"] = maxObjectSize
-	}
-	if minFree := strings.TrimSpace(r.FormValue("settings_min_free_bytes")); minFree != "" {
-		settings["min_free_bytes"] = minFree
-	}
-	if quotaMargin := strings.TrimSpace(r.FormValue("settings_quota_margin_bytes")); quotaMargin != "" {
-		settings["quota_margin_bytes"] = quotaMargin
-	}
-	if monthlyQuota := strings.TrimSpace(r.FormValue("settings_monthly_upload_quota_bytes")); monthlyQuota != "" {
-		settings["monthly_upload_quota_bytes"] = monthlyQuota
-	}
-	if alertThreshold := strings.TrimSpace(r.FormValue("settings_quota_alert_threshold_percent")); alertThreshold != "" {
-		settings["quota_alert_threshold_percent"] = alertThreshold
+	settings, err := providerFormSettings(existing.Settings, r.Form)
+	if err != nil {
+		h.index(w, r, "Could not save provider: "+err.Error())
+		return
 	}
 	account := domain.ProviderAccount{
 		ID:            strings.TrimSpace(r.FormValue("id")),
@@ -474,6 +457,60 @@ func (h *Handler) createProviderFromForm(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	h.redirectHome(w, r)
+}
+
+// providerFormFields maps each settings field of the provider form to the
+// setting it owns.
+var providerFormFields = map[string]string{
+	"settings_path":                          "path",
+	"settings_cloud_name":                    "cloud_name",
+	"settings_vercel_access":                 "access",
+	"settings_vercel_store_id":               "store_id",
+	"settings_cost_per_gb_month":             "cost_per_gb_month",
+	"settings_max_object_size_bytes":         "max_object_size_bytes",
+	"settings_min_free_bytes":                "min_free_bytes",
+	"settings_quota_margin_bytes":            "quota_margin_bytes",
+	"settings_monthly_upload_quota_bytes":    "monthly_upload_quota_bytes",
+	"settings_quota_alert_threshold_percent": "quota_alert_threshold_percent",
+}
+
+// providerFormSettings returns the settings a provider form saves over stored.
+// Each field sets its setting, or removes it when empty. The others are kept
+// unless settings_extra, one key=value per line, sets them or, with an empty
+// value, removes them.
+func providerFormSettings(stored map[string]string, form url.Values) (map[string]string, error) {
+	settings := maps.Clone(stored)
+	if settings == nil {
+		settings = map[string]string{}
+	}
+	owned := map[string]bool{}
+	for field, key := range providerFormFields {
+		owned[key] = true
+		if value := strings.TrimSpace(form.Get(field)); value != "" {
+			settings[key] = value
+		} else {
+			delete(settings, key)
+		}
+	}
+	for line := range strings.SplitSeq(form.Get("settings_extra"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		key, value, found := strings.Cut(line, "=")
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		switch {
+		case !found || key == "":
+			return nil, fmt.Errorf("additional setting %q must be written key=value", line)
+		case owned[key]:
+			return nil, fmt.Errorf("setting %q has its own field", key)
+		case value == "":
+			delete(settings, key)
+		default:
+			settings[key] = value
+		}
+	}
+	return settings, nil
 }
 
 func (h *Handler) deleteProviderFromForm(w http.ResponseWriter, r *http.Request, id string) {
@@ -564,25 +601,77 @@ func (h *Handler) createBucketFromForm(w http.ResponseWriter, r *http.Request) {
 		}
 		bucket.LifecycleRules = rules
 	}
-	if err := h.createOrModifyBucket(r.Context(), name, configure); err != nil {
-		h.index(w, r, "Could not save bucket: "+err.Error())
+	var expected time.Time
+	if raw := strings.TrimSpace(r.FormValue("if_updated_at")); raw != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			h.bucketFormError(w, r, http.StatusBadRequest, "invalid-if-updated-at", "if_updated_at must be an RFC3339 time", nil)
+			return
+		}
+		expected = parsed
+	}
+	current, err := h.svc.Store.GetBucket(r.Context(), name)
+	exists := err == nil
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		h.bucketFormError(w, r, http.StatusInternalServerError, "store-error", "Could not save bucket: "+err.Error(), nil)
 		return
 	}
-	h.redirectHome(w, r)
+	changed := "Bucket " + name + " changed since this form was opened: reopen it to review the current settings."
+	if !expected.IsZero() && (!exists || !expected.Equal(current.UpdatedAt)) {
+		h.bucketFormError(w, r, http.StatusConflict, "bucket-changed", changed, nil)
+		return
+	}
+	next := domain.Bucket{Name: name}
+	if exists {
+		next = current
+	}
+	configure(&next)
+	// Confirm what saving loses, as the CLI does, on the record it would store.
+	resolved, err := domain.ResolvePlacement(current, next)
+	if err != nil {
+		h.bucketFormError(w, r, http.StatusBadRequest, "invalid-bucket", "Could not save bucket: "+err.Error(), nil)
+		return
+	}
+	if resolved.TrashRetentionDays <= 0 {
+		resolved.TrashRetentionDays = domain.DefaultTrashRetentionDays
+	}
+	if risks := domain.BucketReplacementRisks(current, resolved); len(risks) > 0 && r.FormValue("confirm_losses") != "on" {
+		h.bucketFormError(w, r, http.StatusConflict, "confirmation-required", "Saving bucket "+name+" needs confirmation: "+strings.Join(risks, "; ")+".", risks)
+		return
+	}
+	if exists {
+		// The times make the save update only the record read above.
+		err = h.svc.SaveBucket(r.Context(), next)
+	} else {
+		var created bool
+		if created, err = h.svc.CreateBucket(r.Context(), next); err == nil && !created {
+			err = store.ErrBucketChanged
+		}
+	}
+	switch {
+	case errors.Is(err, store.ErrBucketChanged), errors.Is(err, store.ErrNoSuchBucket):
+		h.bucketFormError(w, r, http.StatusConflict, "bucket-changed", changed, nil)
+	case errors.Is(err, app.ErrInvalidBucketState):
+		h.bucketFormError(w, r, http.StatusBadRequest, "invalid-bucket", "Could not save bucket: "+err.Error(), nil)
+	case err != nil:
+		h.bucketFormError(w, r, http.StatusInternalServerError, "bucket-save-failed", "Could not save bucket: "+err.Error(), nil)
+	case wantsJSON(r):
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
+	default:
+		h.redirectHome(w, r)
+	}
 }
 
-func (h *Handler) createOrModifyBucket(ctx context.Context, name string, configure func(*domain.Bucket)) error {
-	err := h.svc.ModifyBucket(ctx, name, configure)
-	if !errors.Is(err, store.ErrNoSuchBucket) {
-		return err
+// bucketFormError reports a refused bucket form as JSON to scripts, with the
+// losses that need confirmation, and on the page otherwise.
+func (h *Handler) bucketFormError(w http.ResponseWriter, r *http.Request, status int, code, message string, losses []string) {
+	if wantsJSON(r) {
+		writeJSON(w, status, map[string]any{"type": "https://bucketmux.local/errors/" + code, "title": http.StatusText(status), "status": status, "detail": message, "losses": losses})
+		return
 	}
-	bucket := domain.Bucket{Name: name}
-	configure(&bucket)
-	if created, err := h.svc.CreateBucket(ctx, bucket); err != nil || created {
-		return err
-	}
-	// It was created meanwhile.
-	return h.svc.ModifyBucket(ctx, name, configure)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	h.index(w, r, message)
 }
 
 // normalizeBucketTargets cleans the replication targets of a bucket sent by a
@@ -1534,6 +1623,7 @@ type adminPageData struct {
 	WASMPluginJobs    []domain.WASMPluginJob
 	OIDCEnabled       bool
 	TotalBytes        int64
+	PublicBaseURL     string
 	Message           string
 }
 
@@ -1847,6 +1937,15 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BucketMux admin</title>
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    (() => {
+      let theme = '';
+      try { theme = window.localStorage.getItem('bucketmux-admin-theme') || ''; } catch (_) {}
+      if (theme !== 'dark' && theme !== 'light') theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.dataset.theme = theme;
+    })();
+  </script>
   <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.10/dist/htmx.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" crossorigin="anonymous" defer></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23171717'/%3E%3Cpath d='M10 8h7.5c4 0 6 1.6 6 4.3 0 1.8-.9 3.1-2.7 3.7 2.1.6 3.2 1.9 3.2 3.9 0 2.8-2.2 4.6-6.2 4.6H10V8Zm6.9 6.5c1.7 0 2.5-.6 2.5-1.8 0-1.1-.8-1.7-2.5-1.7h-2.8v3.5h2.8Zm.4 6.9c1.8 0 2.7-.7 2.7-2s-.9-1.9-2.7-1.9h-3.2v3.9h3.2Z' fill='white'/%3E%3C/svg%3E" />
   <style>
@@ -1971,6 +2070,14 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
     .browser-toolbar{grid-template-columns:minmax(150px,.65fr) minmax(220px,1.35fr) minmax(140px,.55fr)}.folder-btn{border-color:var(--line);border-radius:6px;background:var(--panel);color:var(--text)}.folder-btn:hover{background:var(--panel-2)}.progress{height:6px;border:0;background:var(--line)}.progress span{background:var(--success)}.code{background:var(--panel-2);border-color:var(--line);border-radius:6px;color:var(--text)}
     .admin-dialog{width:min(680px,calc(100vw - 28px));border-color:var(--line);border-radius:10px;background:var(--panel);color:var(--text);box-shadow:var(--shadow)}.admin-dialog::backdrop{background:rgba(0,0,0,.48);backdrop-filter:blur(2px)}.dialog-header{padding:18px 20px;border-color:var(--line)}.dialog-body{padding:20px}.dialog-close{border-color:var(--line);background:var(--panel);color:var(--text);border-radius:6px}.dialog-close:hover{background:var(--panel-2)}.footer{padding-top:20px;border-top:1px solid var(--line);text-align:left}
     .search-empty{margin-bottom:20px}.filtered-out{display:none!important}
+    .table-wrap{position:relative}.visually-hidden{position:absolute;clip-path:inset(50%);overflow:hidden;width:1px;height:1px;margin:-1px;padding:0;border:0;white-space:nowrap}
+    .field-note{margin:0;color:var(--muted);font-size:12px;line-height:1.5}.field-note:empty{display:none}.notice ul{margin:8px 0;padding-left:18px}.notice .checkbox{color:inherit}
+    .placement-fieldset{border:1px solid var(--line);border-radius:7px;padding:12px 14px;margin:0;display:grid;gap:10px;min-width:0}.placement-fieldset legend{padding:0 4px;font-size:12px;font-weight:600}
+    .placement-shards{display:grid;gap:6px}.placement-shard{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.placement-shard .checkbox{margin:0;color:var(--text);min-width:0;overflow-wrap:anywhere}.placement-weight{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}.placement-weight input{width:88px}
+    .placement-rule{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:10px;align-items:end;padding:10px 0;border-top:1px solid var(--line)}.placement-rule:first-child{border-top:0;padding-top:0}.placement-report{margin-top:16px;font-size:12px}
+    .table td .name,.table td .mono,.table td .sub{overflow-wrap:break-word}[hidden]{display:none!important}input[readonly]{background:var(--panel-2);color:var(--muted)}
+    dialog:modal{overscroll-behavior:contain}.admin-dialog::backdrop{overflow:hidden;overscroll-behavior:contain}
+    @media (max-width:760px){.placement-rule{grid-template-columns:1fr}}
     @media (max-width:1100px){.grid{grid-template-columns:1fr}.grid>aside{grid-row:1}.grid>aside .stack,.grid>aside.stack{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.stat:nth-child(2){border-right:0}.stat:nth-child(-n+2){border-bottom:1px solid var(--line)}}
     @media (max-width:760px){.app-shell{display:block}.workspace{grid-column:auto}.sidebar{transform:translateX(-100%);transition:transform .18s ease;box-shadow:var(--shadow)}.sidebar.open{transform:translateX(0)}.topbar{height:58px;padding:0 16px}.icon-btn.mobile-menu{display:grid}.dashboard-search{width:min(100%,320px)}.search-shortcut,.topbar-status{display:none}.shell{padding:24px 16px 48px}.page-heading{display:grid}.hero-actions{justify-content:flex-start}.stats{grid-template-columns:1fr}.stat{border-right:0;border-bottom:1px solid var(--line)}.stat:last-child{border-bottom:0}.grid>aside .stack,.grid>aside.stack{grid-template-columns:1fr}.form-grid,.browser-toolbar,.provider-catalog{grid-template-columns:1fr}.card-header{align-items:flex-start}.table-wrap{overflow-x:auto}.hero h2{font-size:25px}}
   </style>
@@ -2026,7 +2133,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
 
     <div id="dashboard-search-empty" class="empty search-empty" hidden>No dashboard sections match this filter.</div>
 
-    {{if .Message}}<div class="notice">{{.Message}}</div>{{end}}
+    {{if .Message}}<div class="notice error" role="alert">{{.Message}}</div>{{end}}
 
     <div class="grid">
       <div class="stack">
@@ -2035,7 +2142,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
           <div class="card-body table-wrap">
             {{if .Providers}}
             <table class="table">
-              <thead><tr><th>Provider</th><th>Type</th><th>Target</th><th>Usage</th><th>Status</th><th></th></tr></thead>
+              <thead><tr><th>Provider</th><th>Type</th><th>Target</th><th>Usage</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
               <tbody>
               {{range .Providers}}
                 {{$brand := providerBrand .}}
@@ -2043,9 +2150,9 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
                   <td><span class="provider-identity">{{template "providerIcon" $brand}}<span class="provider-identity-copy"><span class="name">{{.ID}}</span><span class="sub">{{.Name}}</span></span></span></td>
                   <td><span class="pill">{{.Kind}}</span></td>
                   <td><span class="mono">{{if .Endpoint}}{{.Endpoint}}{{else}}{{index .Settings "path"}}{{end}}</span><span class="sub">bucket: {{.Bucket}}</span></td>
-                  <td><span class="mono">{{formatBytes .UsedBytes}} / {{formatBytes .CapacityBytes}}</span><span class="sub">priority {{.Priority}}</span></td>
+                  <td><span class="mono">{{formatBytes .UsedBytes}} / {{if .CapacityBytes}}{{formatBytes .CapacityBytes}}{{else}}unlimited{{end}}</span><span class="sub">priority {{.Priority}}</span></td>
                   <td>{{if .Enabled}}<span class="pill enabled">enabled</span>{{else}}<span class="pill disabled">disabled</span>{{end}}</td>
-                  <td><div class="row-actions"><button class="btn compact secondary" type="button" data-test-provider="{{.ID}}">Test</button><button class="btn compact secondary" type="button" data-inventory-provider="{{.ID}}" data-open-dialog="inventory-dialog">Import</button><form method="post" action="/admin/providers/{{.ID}}/delete"><button class="btn compact danger" type="submit">Delete</button></form></div></td>
+                  <td><div class="row-actions"><button class="btn compact secondary" type="button" data-edit-provider="{{.ID}}">Edit</button><button class="btn compact secondary" type="button" data-test-provider="{{.ID}}">Test</button><button class="btn compact secondary" type="button" data-inventory-provider="{{.ID}}" data-open-dialog="inventory-dialog">Import</button><form method="post" action="/admin/providers/{{.ID}}/delete" data-confirm="Delete provider {{.ID}}? BucketMux refuses while objects, jobs or placements still use it."><button class="btn compact danger" type="submit">Delete</button></form></div></td>
                 </tr>
               {{end}}
               </tbody>
@@ -2067,7 +2174,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
                   <td><span class="pill {{.Status}}">{{.Status}}</span></td>
                   <td>{{.Message}}</td>
                   <td><span class="mono">{{.LatencyMillis}} ms</span></td>
-                  <td><span class="mono">{{.CheckedAt}}</span></td>
+                  <td><span class="mono">{{.CheckedAt.UTC.Format "2006-01-02 15:04:05 UTC"}}</span></td>
                 </tr>
               {{end}}
               </tbody>
@@ -2080,7 +2187,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
           <div class="card-header"><div><h2 class="card-title">Provider quota</h2><p class="card-desc">Atomic reservations, configured hard limits, and remotely reconciled measurements are shown separately.</p></div></div>
           <div class="card-body table-wrap">
             {{if .ProviderQuotas}}<table class="table"><thead><tr><th>Provider</th><th>Used</th><th>Reserved</th><th>Available</th><th>Monthly uploads</th><th>Source</th></tr></thead><tbody>
-            {{range .ProviderQuotas}}<tr><td><span class="mono">{{.ProviderAccountID}}</span></td><td>{{formatBytes .UsedBytes}}</td><td>{{formatBytes .ReservedBytes}}</td><td>{{if eq .AvailableBytes -1}}unlimited{{else}}{{formatBytes .AvailableBytes}}{{end}}</td><td>{{formatBytes .MonthlyUploadedBytes}}{{if gt .MonthlyLimitBytes 0}} / {{formatBytes .MonthlyLimitBytes}}{{end}}</td><td><span class="pill {{if .Reliable}}healthy{{else}}degraded{{end}}">{{if .Source}}{{.Source}}{{else}}not measured{{end}}</span></td></tr>{{end}}
+            {{range .ProviderQuotas}}<tr><td><span class="name">{{index $.ProviderNames .ProviderAccountID}}</span><span class="sub mono">{{.ProviderAccountID}}</span></td><td>{{formatBytes .UsedBytes}}</td><td>{{formatBytes .ReservedBytes}}</td><td>{{if eq .AvailableBytes -1}}unlimited{{else}}{{formatBytes .AvailableBytes}}{{end}}</td><td>{{formatBytes .MonthlyUploadedBytes}}{{if gt .MonthlyLimitBytes 0}} / {{formatBytes .MonthlyLimitBytes}}{{end}}</td><td><span class="pill {{if .Reliable}}healthy{{else}}degraded{{end}}">{{if .Source}}{{.Source}}{{else}}not measured{{end}}</span></td></tr>{{end}}
             </tbody></table>{{else}}<div class="empty">No provider quota data yet.</div>{{end}}
           </div>
         </section>
@@ -2127,7 +2234,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
           <div class="card-body table-wrap">
             {{if .Hooks}}
             <table class="table">
-              <thead><tr><th>Hook</th><th>Request</th><th>Events</th><th>Secret headers</th><th>Status</th><th></th></tr></thead>
+              <thead><tr><th>Hook</th><th>Request</th><th>Events</th><th>Secret headers</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
               <tbody>
               {{range .Hooks}}
                 <tr>
@@ -2136,7 +2243,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
                   <td><span class="mono">{{join .Events ", "}}</span></td>
                   <td><span class="mono">{{if .HeaderNames}}{{join .HeaderNames ", "}}{{else}}—{{end}}</span></td>
                   <td>{{if .Enabled}}<span class="pill enabled">enabled</span>{{else}}<span class="pill disabled">disabled</span>{{end}}</td>
-                  <td><form method="post" action="/admin/hooks/{{.ID}}/delete"><button class="btn danger" type="submit">Delete</button></form></td>
+                  <td><div class="row-actions"><button class="btn compact secondary" type="button" data-edit-hook="{{.ID}}">Edit</button><form method="post" action="/admin/hooks/{{.ID}}/delete" data-confirm="Delete hook {{.ID}}? Its pending deliveries are no longer sent."><button class="btn compact danger" type="submit">Delete</button></form></div></td>
                 </tr>
               {{end}}
               </tbody>
@@ -2172,7 +2279,8 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
           <div class="card-header"><div><h2 class="card-title">Buckets</h2><p class="card-desc">Logical buckets exposed by the gateway.</p></div><div class="card-header-actions"><button class="btn compact" type="button" data-open-dialog="bucket-dialog">New bucket</button><button class="btn compact secondary" type="button" data-open-dialog="upload-dialog">Upload object</button></div></div>
           <div class="card-body">
             {{if .Buckets}}
-            <div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Replication targets</th><th>Protection</th></tr></thead><tbody>{{range .Buckets}}<tr><td><span class="name">{{.Name}}</span></td><td><span class="mono">{{if .ReplicationProviderIDs}}{{join .ReplicationProviderIDs ", "}}{{else}}none{{end}}</span></td><td><span class="sub">{{if .VersioningEnabled}}versioned · {{end}}{{if .TrashEnabled}}trash {{.TrashRetentionDays}}d · {{end}}{{if .ObjectLockEnabled}}object lock{{end}}{{if and (not .VersioningEnabled) (not .TrashEnabled) (not .ObjectLockEnabled)}}standard{{end}}</span></td></tr>{{end}}</tbody></table></div>
+            <div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Placement</th><th>Replication targets</th><th>Protection</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>{{range .Buckets}}<tr><td><span class="name">{{.Name}}</span></td><td>{{with .Placement}}<span class="mono">{{.Strategy}}</span><span class="sub">shards: {{range $i, $shard := .Shards}}{{if $i}}, {{end}}{{$shard.Provider}}{{if ne $shard.Weight 1}}×{{$shard.Weight}}{{end}}{{end}}</span>{{else}}<span class="sub">any enabled provider</span>{{end}}</td><td><span class="mono">{{if .ReplicationProviderIDs}}{{join .ReplicationProviderIDs ", "}}{{else}}none{{end}}</span></td><td><span class="sub">{{if .VersioningEnabled}}versioned · {{end}}{{if .TrashEnabled}}trash {{.TrashRetentionDays}}d · {{end}}{{if .ObjectLockEnabled}}object lock{{if .DefaultRetentionMode}} · {{.DefaultRetentionMode}} {{.DefaultRetentionDays}}d{{end}}{{end}}{{if and (not .VersioningEnabled) (not .TrashEnabled) (not .ObjectLockEnabled)}}standard{{end}}{{with .LifecycleRules}} · {{len .}} lifecycle rule{{if gt (len .) 1}}s{{end}}{{end}}</span></td><td><div class="row-actions"><button class="btn compact secondary" type="button" data-edit-bucket="{{.Name}}">Edit</button><button class="btn compact secondary" type="button" data-placement-bucket="{{.Name}}">Placement</button><button class="btn compact danger" type="button" data-delete-bucket="{{.Name}}">Delete</button></div></td></tr>{{end}}</tbody></table></div>
+            <div id="bucket-table-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
             {{else}}<div class="empty">No buckets yet. Create a logical bucket to expose it through the S3 API.</div>
             {{end}}
           </div>
@@ -2200,7 +2308,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
               </label>
             </div>
             <div class="actions"><button id="object-browser-load" class="btn" type="button">Load objects</button><button id="object-browser-up" class="btn secondary" type="button">Up one level</button></div>
-            <div id="object-browser-status" class="notice" hidden style="margin-top:16px;margin-bottom:0"></div>
+            <div id="object-browser-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
             <div id="object-browser-prefixes" class="prefix-list"></div>
             <div class="table-wrap" style="margin-top:12px">
               <table class="table">
@@ -2255,14 +2363,14 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         <section id="security-card" class="card" data-search-section>
           <div class="card-header"><div><h2 class="card-title">Access credentials</h2><p class="card-desc">Scoped S3 keys with roles, bucket/prefix boundaries, rotation and expiry. {{if .OIDCEnabled}}OIDC is enabled for admin access.{{else}}OIDC is available through admin configuration.{{end}}</p></div><div class="card-header-actions"><button class="btn compact" type="button" data-open-dialog="credential-dialog">Create key</button></div></div>
           <div class="card-body table-wrap">
-            {{if .AccessCredentials}}<table class="table"><thead><tr><th>Name</th><th>Access key</th><th>Role</th><th>Scope</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>{{range .AccessCredentials}}<tr><td><span class="name">{{.Name}}</span><span class="sub mono">{{.ID}}</span></td><td><span class="mono">{{.AccessKey}}</span></td><td><span class="pill">{{.Role}}</span></td><td><span class="mono">{{join .BucketPatterns ", "}}</span><span class="sub">prefix {{join .PrefixPatterns ", "}}</span></td><td><span class="mono">{{if .ExpiresAt.IsZero}}never{{else}}{{.ExpiresAt}}{{end}}</span></td><td>{{if .Enabled}}<span class="pill enabled">enabled</span>{{else}}<span class="pill disabled">disabled</span>{{end}}</td><td><button class="btn compact secondary" type="button" data-rotate-credential="{{.ID}}">Rotate</button></td></tr>{{end}}</tbody></table>{{else}}<div class="empty">No scoped keys yet. The root S3 key from configuration remains active for recovery.</div>{{end}}
+            {{if .AccessCredentials}}<table class="table"><thead><tr><th>Name</th><th>Access key</th><th>Role</th><th>Scope</th><th>Expires</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>{{range .AccessCredentials}}<tr><td><span class="name">{{.Name}}</span><span class="sub mono">{{.ID}}</span></td><td><span class="mono">{{.AccessKey}}</span></td><td><span class="pill">{{.Role}}</span></td><td><span class="mono">{{join .BucketPatterns ", "}}</span><span class="sub">prefix {{join .PrefixPatterns ", "}}</span></td><td><span class="mono">{{if .ExpiresAt.IsZero}}never{{else}}{{.ExpiresAt.UTC.Format "2006-01-02 15:04 UTC"}}{{end}}</span></td><td>{{if .Enabled}}<span class="pill enabled">enabled</span>{{else}}<span class="pill disabled">disabled</span>{{end}}</td><td><div class="row-actions"><button class="btn compact secondary" type="button" data-edit-credential="{{.ID}}">Edit</button><button class="btn compact secondary" type="button" data-rotate-credential="{{.ID}}">Rotate</button><button class="btn compact danger" type="button" data-delete-credential="{{.ID}}" data-credential-name="{{.Name}}">Delete</button></div></td></tr>{{end}}</tbody></table>{{else}}<div class="empty">No scoped keys yet. The root S3 key from configuration remains active for recovery.</div>{{end}}
           </div>
         </section>
 
         <section id="protection-card" class="card" data-search-section>
           <div class="card-header"><div><h2 class="card-title">Recoverable trash</h2><p class="card-desc">Objects remain recoverable until their bucket retention period expires. Lifecycle purges expired entries.</p></div><div class="card-header-actions"><button id="lifecycle-run" class="btn compact secondary" type="button">Run lifecycle</button></div></div>
           <div class="card-body table-wrap">
-            {{if .TrashObjects}}<table class="table"><thead><tr><th>Object</th><th>Provider</th><th>Deleted</th><th>Purge after</th><th></th></tr></thead><tbody>{{range .TrashObjects}}<tr><td><span class="name">{{.Object.Bucket}}/{{.Object.Key}}</span><span class="sub">{{formatBytes .Object.Size}}</span></td><td><span class="mono">{{.Object.ProviderAccountID}}</span></td><td><span class="mono">{{.DeletedAt}}</span></td><td><span class="mono">{{.PurgeAfter}}</span></td><td><button class="btn compact secondary" type="button" data-restore-trash="{{.ID}}">Restore</button></td></tr>{{end}}</tbody></table>{{else}}<div class="empty">Trash is empty. Enable it per bucket to make normal deletes recoverable.</div>{{end}}
+            {{if .TrashObjects}}<table class="table"><thead><tr><th>Object</th><th>Provider</th><th>Deleted</th><th>Purge after</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody>{{range .TrashObjects}}<tr><td><span class="name">{{.Object.Bucket}}/{{.Object.Key}}</span><span class="sub">{{formatBytes .Object.Size}}</span></td><td><span class="mono">{{.Object.ProviderAccountID}}</span></td><td><span class="mono">{{.DeletedAt.UTC.Format "2006-01-02 15:04 UTC"}}</span></td><td><span class="mono">{{.PurgeAfter.UTC.Format "2006-01-02 15:04 UTC"}}</span></td><td><button class="btn compact secondary" type="button" data-restore-trash="{{.ID}}">Restore</button></td></tr>{{end}}</tbody></table>{{else}}<div class="empty">Trash is empty. Enable it per bucket to make normal deletes recoverable.</div>{{end}}
           </div>
         </section>
 
@@ -2282,7 +2390,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
               <tbody>
               {{range .AuditEvents}}
                 <tr>
-                  <td><span class="pill failed">{{.Action}}</span><span class="sub">{{.CreatedAt.Format "2006-01-02 15:04:05 UTC"}}</span></td>
+                  <td><span class="pill">{{.Action}}</span><span class="sub">{{.CreatedAt.Format "2006-01-02 15:04:05 UTC"}}</span></td>
                   <td><span class="mono">{{.Bucket}}/{{.Key}}</span><span class="sub">{{.TargetID}}</span></td>
                   <td><span class="mono">{{.Actor}}</span></td>
                   <td><span class="sub">{{.Detail}}</span></td>
@@ -2311,10 +2419,10 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         </section>
 
         <section id="quick-test-card" class="card" data-search-section>
-          <div class="card-header"><div><h2 class="card-title">Quick test</h2><p class="card-desc">Using the default local development credentials.</p></div></div>
-          <div class="card-body"><pre class="code">curl -X PUT http://localhost:8080/images/demo.txt \
-  -H 'X-S3LS-Access-Key: local-access-key' \
-  -H 'X-S3LS-Secret-Key: local-secret-key' \
+          <div class="card-header"><div><h2 class="card-title">Quick test</h2><p class="card-desc">Upload with the root S3 key of your configuration, or a scoped key.</p></div></div>
+          <div class="card-body"><pre class="code">curl -X PUT {{.PublicBaseURL}}/{{with .Buckets}}{{(index . 0).Name}}{{else}}BUCKET{{end}}/demo.txt \
+  -H "X-S3LS-Access-Key: $S3_ACCESS_KEY" \
+  -H "X-S3LS-Secret-Key: $S3_SECRET_KEY" \
   --data 'hello world'</pre></div>
         </section>
       </aside>
@@ -2341,7 +2449,8 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
           <form id="provider-form" method="post" action="/admin/providers">
             <input id="provider-kind" type="hidden" name="kind" value="s3-compatible">
             <div class="form-grid one">
-              <label>Account ID <span class="hint">unique inside BucketMux</span><input id="provider-id" required name="id" placeholder="r2-main"></label>
+              <label>Account ID <span class="hint">unique inside BucketMux</span><input id="provider-id" required name="id" placeholder="r2-main" autocomplete="off" spellcheck="false" aria-describedby="provider-id-hint"></label>
+              <p id="provider-id-hint" class="field-note" role="status"></p>
               <label>Display name<input id="provider-name" name="name" placeholder="Cloudflare R2 main"></label>
               <label>Remote bucket<input id="provider-bucket" required name="bucket" placeholder="images"></label>
 
@@ -2359,7 +2468,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
                 <summary>Advanced routing and capacity</summary>
                 <div class="provider-advanced-body form-grid one">
                   <div class="form-grid">
-                    <label>Capacity bytes<input id="provider-capacity" name="capacity_bytes" type="number" value="10737418240"></label>
+                    <label>Capacity bytes <span class="hint">0 is unlimited</span><input id="provider-capacity" name="capacity_bytes" type="number" value="10737418240"></label>
                     <label>Priority<input id="provider-priority" name="priority" type="number" value="100"></label>
                   </div>
                   <label>Cost per GB/month <span class="hint">lower cost wins on priority tie</span><input name="settings_cost_per_gb_month" placeholder="0.015"></label>
@@ -2368,6 +2477,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
                   <label>Atomic quota margin bytes <span class="hint">never reserve the final safety margin</span><input name="settings_quota_margin_bytes" type="number" min="0" placeholder="536870912"></label>
                   <label>Monthly upload quota bytes <span class="hint">resets atomically each UTC month</span><input name="settings_monthly_upload_quota_bytes" type="number" min="0" placeholder="107374182400"></label>
                   <label>Quota alert threshold %<input name="settings_quota_alert_threshold_percent" type="number" min="1" max="100" value="85"></label>
+                  <label>Additional settings <span class="hint">one key=value per line, such as failure_domain=rack-1 or role=staging; settings not listed are kept, and key= removes one</span><textarea id="provider-extra" name="settings_extra" spellcheck="false" placeholder="failure_domain=rack-1"></textarea></label>
                   <label class="checkbox"><input type="checkbox" name="enabled" checked> Enabled</label>
                 </div>
               </details>
@@ -2379,12 +2489,13 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
     </dialog>
 
     <dialog id="bucket-dialog" class="admin-dialog" aria-labelledby="bucket-dialog-title">
-      <div class="dialog-header"><div><h2 id="bucket-dialog-title" class="card-title">Create / update bucket</h2><p class="card-desc">Configure logical buckets and their replication providers.</p></div><button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button></div>
+      <div class="dialog-header"><div><h2 id="bucket-dialog-title" class="card-title">Create bucket</h2><p id="bucket-dialog-description" class="card-desc">Configure logical buckets and their replication providers.</p></div><button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button></div>
       <div class="dialog-body">
-        <form method="post" action="/admin/buckets">
+        <form id="bucket-form" method="post" action="/admin/buckets">
+          <input type="hidden" name="if_updated_at" value="">
           <div class="form-grid one">
-            <label>Bucket name<input required name="name" placeholder="images"></label>
-            <label>Replication providers <span class="hint">optional; select zero or more replication targets</span>
+            <label>Bucket name<input required name="name" placeholder="images" autocomplete="off" spellcheck="false"></label>
+            <label>Replication providers <span class="hint">optional; select zero or more replication targets. A bucket with a placement takes them from its placement.</span>
               <select name="replication_provider_ids" multiple size="5">
                 {{range .Providers}}<option value="{{.ID}}">{{.ID}} — {{.Name}}</option>{{end}}
               </select>
@@ -2396,9 +2507,12 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
             <label class="checkbox"><input type="checkbox" name="object_lock_enabled"> Enable Object Lock <span class="hint">also enables versioning</span></label>
             <div class="form-grid"><label>Default retention mode<select name="default_retention_mode"><option value="">None</option><option value="GOVERNANCE">Governance</option><option value="COMPLIANCE">Compliance</option></select></label><label>Default retention days<input name="default_retention_days" type="number" min="0" value="0"></label></div>
             <div class="provider-fields-title">Lifecycle</div>
-            <div class="form-grid"><label>Prefix<input name="lifecycle_prefix" placeholder="logs/"></label><label>Expire current objects after days<input name="lifecycle_expire_days" type="number" min="0" value="0"></label></div>
+            <div class="form-grid"><label>Prefix<input name="lifecycle_prefix" placeholder="logs/"></label><label>Expire current objects after days <span class="hint">0 adds no rule and keeps an existing one</span><input name="lifecycle_expire_days" type="number" min="0" value="0"></label></div>
+            <p id="bucket-lifecycle-note" class="field-note" hidden></p>
           </div>
-          <div class="actions"><button class="btn" type="submit">Save bucket settings</button><button class="btn secondary" type="reset">Reset</button><button class="btn secondary" type="button" data-dialog-close>Cancel</button></div>
+          <div id="bucket-losses" class="notice error" role="alert" hidden style="margin-top:16px;margin-bottom:0"><strong>Saving changes protection:</strong><ul id="bucket-losses-list"></ul><label class="checkbox"><input id="bucket-confirm-losses" type="checkbox" name="confirm_losses"> I understand, save anyway</label></div>
+          <div id="bucket-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
+          <div class="actions"><button id="bucket-submit" class="btn" type="submit">Save bucket settings</button><button class="btn secondary" type="reset">Reset</button><button class="btn secondary" type="button" data-dialog-close>Cancel</button></div>
         </form>
       </div>
     </dialog>
@@ -2416,22 +2530,22 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
             <label>Object key <span class="hint">optional; uses the file name when empty</span><input name="key" placeholder="uploads/photo.jpg"></label>
             <label>File<input required name="file" type="file"></label>
           </div>
-          <div id="upload-status" class="notice" hidden style="margin-top:16px;margin-bottom:0"></div>
+          <div id="upload-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
           <div class="actions"><button class="btn" type="submit">Upload file</button><button class="btn secondary" type="button" data-dialog-close>Cancel</button></div>
         </form>
       </div>
     </dialog>
 
     <dialog id="hook-dialog" class="admin-dialog" aria-labelledby="hook-dialog-title">
-      <div class="dialog-header"><div><h2 id="hook-dialog-title" class="card-title">Add / update HTTP hook</h2><p class="card-desc">Runs after BucketMux confirms the change in its object index.</p></div><button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button></div>
+      <div class="dialog-header"><div><h2 id="hook-dialog-title" class="card-title">Add HTTP hook</h2><p class="card-desc">Runs after BucketMux confirms the change in its object index.</p></div><button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button></div>
       <div class="dialog-body">
-        <form method="post" action="/admin/hooks">
+        <form id="hook-form" method="post" action="/admin/hooks">
           <div class="form-grid one">
-            <label>ID<input required name="id" placeholder="notify-api"></label>
+            <label>ID<input required name="id" placeholder="notify-api" autocomplete="off" spellcheck="false"></label>
             <label>Name<input name="name" placeholder="Notify API"></label>
             <label>URL<input required name="url" type="url" placeholder="https://example.com/bucketmux/hooks"></label>
             <label>Method<select name="method"><option value="POST">POST</option><option value="PUT">PUT</option><option value="PATCH">PATCH</option><option value="GET">GET</option></select></label>
-            <label>Secret headers <span class="hint">one per line as Header-Name: value; encrypted and never displayed again</span><textarea name="headers" placeholder="X-Webhook-Secret: super-secret&#10;Authorization: Bearer token"></textarea></label>
+            <label>Secret headers <span class="hint">one per line as Header-Name: value; encrypted and never displayed again</span><span id="hook-header-note" class="hint" hidden></span><textarea name="headers" placeholder="X-Webhook-Secret: super-secret&#10;Authorization: Bearer token"></textarea></label>
             <label class="checkbox"><input type="checkbox" name="events" value="object.created" checked> object.created</label>
             <label class="checkbox"><input type="checkbox" name="events" value="object.deleted"> object.deleted</label>
             <label class="checkbox"><input type="checkbox" name="enabled" checked> Enabled</label>
@@ -2470,7 +2584,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
             </label>
             <label id="migration-confirm-label" hidden>Move confirmation <span class="hint">type exactly: Migrate permanently</span><input id="migration-confirm" autocomplete="off" placeholder="Migrate permanently"></label>
           </div>
-          <div id="migration-status" class="notice" hidden style="margin-top:16px;margin-bottom:0"></div>
+          <div id="migration-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
           <div class="actions"><button id="migration-submit" class="btn" type="submit">Start migration job</button><button class="btn secondary" type="button" data-dialog-close>Cancel</button></div>
         </form>
       </div>
@@ -2488,14 +2602,14 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
             <label>Prefix <span class="hint">optional</span><input id="inventory-prefix" placeholder="archive/"></label>
             <label>Mode<select id="inventory-mode"><option value="import">Import missing objects</option><option value="reconcile">Import and report indexed objects missing remotely</option></select></label>
           </div>
-          <div id="inventory-status" class="notice" hidden style="margin-top:16px;margin-bottom:0"></div>
+          <div id="inventory-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
           <div class="actions"><button class="btn" type="submit">Start inventory</button><button class="btn secondary" type="button" data-dialog-close>Cancel</button></div>
         </form>
       </div>
     </dialog>
 
     <dialog id="credential-dialog" class="admin-dialog" aria-labelledby="credential-dialog-title">
-      <div class="dialog-header"><div><h2 id="credential-dialog-title" class="card-title">Create scoped S3 key</h2><p class="card-desc">The secret is displayed once. Store it in your secret manager before closing.</p></div><button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button></div>
+      <div class="dialog-header"><div><h2 id="credential-dialog-title" class="card-title">Create scoped S3 key</h2><p id="credential-dialog-description" class="card-desc">The secret is displayed once. Store it in your secret manager before closing.</p></div><button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button></div>
       <div class="dialog-body">
         <form id="credential-form">
           <div class="form-grid one">
@@ -2503,12 +2617,12 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
             <label>Role<select id="credential-role"><option value="read-write">Read and write</option><option value="read-only">Read only</option><option value="admin">S3 administrator</option></select></label>
             <label>Bucket patterns <span class="hint">comma-separated globs</span><input id="credential-buckets" value="*" placeholder="assets-*, backups"></label>
             <label>Prefix patterns <span class="hint">comma-separated globs</span><input id="credential-prefixes" value="*" placeholder="public/*"></label>
-            <label>Expires at <span class="hint">optional, RFC3339</span><input id="credential-expires" type="datetime-local"></label>
+            <label>Expires at <span class="hint">optional, in your local time; empty never expires</span><input id="credential-expires" type="datetime-local"></label>
             <label class="checkbox"><input id="credential-enabled" type="checkbox" checked> Enabled</label>
           </div>
-          <div id="credential-status" class="notice" hidden style="margin-top:16px;margin-bottom:0"></div>
+          <div id="credential-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
           <div id="credential-secret-panel" class="public-url-panel" hidden><label>Secret key<textarea id="credential-secret" readonly></textarea></label><div class="actions"><button id="credential-copy" class="btn secondary" type="button">Copy credentials</button></div></div>
-          <div class="actions"><button class="btn" type="submit">Create key</button><button class="btn secondary" type="button" data-dialog-close>Close</button></div>
+          <div class="actions"><button id="credential-submit" class="btn" type="submit">Create key</button><button class="btn secondary" type="button" data-dialog-close>Close</button></div>
         </form>
       </div>
     </dialog>
@@ -2521,7 +2635,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
             <label>Bucket<select id="repair-bucket" required>{{range .Buckets}}<option value="{{.Name}}">{{.Name}}</option>{{end}}</select></label>
             <label>Prefix <span class="hint">optional</span><input id="repair-prefix" placeholder="archive/"></label>
           </div>
-          <div id="repair-status" class="notice" hidden style="margin-top:16px;margin-bottom:0"></div>
+          <div id="repair-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
           <div class="actions"><button class="btn" type="submit">Start durable scan</button><button class="btn secondary" type="button" data-dialog-close>Cancel</button></div>
         </form>
       </div>
@@ -2531,7 +2645,33 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
       <div class="dialog-header"><div><h2 id="placement-dialog-title" class="card-title">Simulate object placement</h2><p class="card-desc">Preview eligibility, policy constraints, capacity and monthly storage cost without uploading.</p></div><button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button></div>
       <div class="dialog-body">
         <form id="placement-form"><div class="form-grid"><label>Bucket<input id="placement-bucket" placeholder="images"></label><label>Object size bytes<input id="placement-size" type="number" min="0" value="104857600"></label></div><div class="actions"><button class="btn" type="submit">Simulate</button></div></form>
-        <div id="placement-status" class="notice" hidden style="margin-top:16px"></div><div id="placement-results" class="table-wrap" style="margin-top:16px"></div>
+        <div id="placement-status" class="notice" role="status" hidden style="margin-top:16px"></div><div id="placement-results" class="table-wrap" style="margin-top:16px"></div>
+      </div>
+    </dialog>
+
+    <dialog id="bucket-placement-dialog" class="admin-dialog" aria-labelledby="bucket-placement-dialog-title">
+      <div class="dialog-header"><div><h2 id="bucket-placement-dialog-title" class="card-title">Bucket placement</h2><p class="card-desc">Choose the shards that take the primary copy of each new object and where each shard's objects are replicated. Existing objects stay where they are until migrated.</p></div><button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button></div>
+      <div class="dialog-body">
+        <form id="bucket-placement-form">
+          <div class="form-grid one">
+            <label>Strategy<select id="bucket-placement-strategy"><option value="rendezvous">Rendezvous: spread keys across shards by weight</option><option value="priority">Priority: provider priority, cost and free space; weights ignored</option></select></label>
+            <fieldset class="placement-fieldset"><legend>Shards</legend>
+              <p class="field-note">Weight 1 to 1000; a shard with weight 2 receives about twice the objects of one with weight 1.</p>
+              <div class="placement-shards">
+                {{range .Providers}}<div class="placement-shard"><label class="checkbox"><input type="checkbox" data-placement-shard="{{.ID}}"> <span><span class="mono">{{.ID}}</span>{{if ne .Name .ID}} <span class="hint">{{.Name}}</span>{{end}}</span></label><label class="placement-weight">Weight<input type="number" min="1" max="1000" value="1" data-placement-weight="{{.ID}}" aria-label="Weight of {{.ID}}"></label></div>{{else}}<p class="empty">Add a provider first.</p>{{end}}
+              </div>
+            </fieldset>
+            <fieldset class="placement-fieldset"><legend>Replica rules</legend>
+              <p class="field-note">Each rule copies the objects of its source shards, or of every shard when none is selected, to its targets.</p>
+              <div id="bucket-placement-rules"></div>
+              <div class="actions" style="margin-top:0"><button id="bucket-placement-add-rule" class="btn secondary compact" type="button">Add replica rule</button></div>
+            </fieldset>
+          </div>
+          <div id="bucket-placement-report" class="placement-report" hidden></div>
+          <div id="bucket-placement-losses" class="notice error" role="alert" hidden style="margin-top:16px;margin-bottom:0"><strong>This change removes protection:</strong><ul id="bucket-placement-losses-list"></ul><label class="checkbox"><input id="bucket-placement-confirm" type="checkbox"> I understand, apply anyway</label></div>
+          <div id="bucket-placement-status" class="notice" role="status" hidden style="margin-top:16px;margin-bottom:0"></div>
+          <div class="actions"><button id="bucket-placement-save" class="btn" type="submit">Save placement</button><button id="bucket-placement-remove" class="btn danger" type="button">Remove placement</button><button class="btn secondary" type="button" data-dialog-close>Close</button></div>
+        </form>
       </div>
     </dialog>
 
@@ -2557,9 +2697,6 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
     (() => {
       const root = document.documentElement;
       const themeToggle = document.getElementById('theme-toggle');
-      let storedTheme = '';
-      try { storedTheme = window.localStorage.getItem('bucketmux-admin-theme') || ''; } catch (_) {}
-      if (storedTheme === 'dark' || storedTheme === 'light') root.dataset.theme = storedTheme;
       const updateThemeControl = () => {
         if (!themeToggle) return;
         const dark = root.dataset.theme === 'dark';
@@ -2662,6 +2799,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         custom: { name: 'Custom S3-compatible', summary: 'Configure any path-style S3-compatible endpoint.', kind: 's3-compatible', id: 'custom-s3', bucket: 'images', region: 'auto', endpoint: '', endpointPlaceholder: 'https://s3.example.com', mark: 'S3', fields: ['endpoint', 'region', 'access-key', 'secret-key'] }
       };
       let selectedProviderPreset = null;
+      let editingProviderID = '';
 
       const providerEndpointFor = (preset) => {
         if (!preset) return '';
@@ -2673,6 +2811,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         selectedProviderPreset = null;
         if (providerCatalogView) providerCatalogView.hidden = false;
         if (providerConfigView) providerConfigView.hidden = true;
+        editingProviderID = '';
         if (providerDialogTitle) providerDialogTitle.textContent = 'Choose a provider';
         if (providerDialogDescription) providerDialogDescription.textContent = 'Start with a tested preset, then enter the credentials for your account.';
       };
@@ -2681,7 +2820,12 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         const preset = providerPresets[presetKey];
         if (!preset || !providerForm) return;
         selectedProviderPreset = presetKey;
+        editingProviderID = '';
         providerForm.reset();
+        if (providerID) providerID.readOnly = false;
+        if (providerBack) providerBack.hidden = false;
+        const idHint = document.getElementById('provider-id-hint');
+        if (idHint) idHint.textContent = '';
         document.querySelectorAll('[data-provider-field]').forEach((field) => {
           field.hidden = !preset.fields.includes(field.getAttribute('data-provider-field'));
         });
@@ -2717,7 +2861,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         if (providerCatalogView) providerCatalogView.hidden = true;
         if (providerConfigView) providerConfigView.hidden = false;
         if (providerDialogTitle) providerDialogTitle.textContent = 'Configure ' + preset.name;
-        if (providerDialogDescription) providerDialogDescription.textContent = 'Use the same account ID to update it. Leave an existing secret empty to preserve it.';
+        if (providerDialogDescription) providerDialogDescription.textContent = 'Enter the account details. To change an existing provider, use Edit in the providers table.';
         if (providerID) providerID.focus();
       };
 
@@ -2731,7 +2875,8 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         if (preset && preset.endpointTemplate && providerEndpoint) providerEndpoint.value = providerEndpointFor(preset);
       });
       if (providerReset) providerReset.addEventListener('click', () => {
-        if (selectedProviderPreset) applyProviderPreset(selectedProviderPreset);
+        if (editingProviderID) editProvider(editingProviderID);
+        else if (selectedProviderPreset) applyProviderPreset(selectedProviderPreset);
       });
 
       const openButtons = document.querySelectorAll('[data-open-dialog]');
@@ -2742,12 +2887,15 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
           const dialog = document.getElementById(button.getAttribute('data-open-dialog'));
           if (!dialog) return;
           if (dialog.id === 'provider-dialog') showProviderCatalog();
+          if (dialog.id === 'bucket-dialog') setBucketMode(null);
+          if (dialog.id === 'hook-dialog') setHookMode(null);
+          if (dialog.id === 'credential-dialog') setCredentialMode(null);
           if (typeof dialog.showModal === 'function') {
             dialog.showModal();
           } else {
             dialog.setAttribute('open', '');
           }
-          const firstField = dialog.querySelector('input,select,textarea,button[type="submit"]');
+          const firstField = dialog.querySelector('input:not([type="hidden"]),select,textarea,button[type="submit"]');
           if (firstField && typeof firstField.focus === 'function') firstField.focus();
         });
       });
@@ -3144,6 +3292,10 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         migrationSubmit.disabled = Boolean(sameProvider || missingMoveConfirmation);
       };
 
+      // Start with two different providers, which a migration needs.
+      if (migrationSource && migrationTarget && migrationSource.value === migrationTarget.value && migrationTarget.options.length > 1) {
+        migrationTarget.selectedIndex = migrationSource.selectedIndex === 0 ? 1 : 0;
+      }
       [migrationMode, migrationSource, migrationTarget, migrationConfirm].forEach((field) => {
         if (field) field.addEventListener('input', updateMigrationFormState);
         if (field) field.addEventListener('change', updateMigrationFormState);
@@ -3275,6 +3427,7 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
       const credentialStatus = document.getElementById('credential-status');
       const credentialSecretPanel = document.getElementById('credential-secret-panel');
       const credentialSecret = document.getElementById('credential-secret');
+      let editingCredential = null;
       const csvValues = (value) => String(value || '').split(',').map((item) => item.trim()).filter(Boolean);
       const revealCredential = (payload, rotated) => {
         if (credentialSecretPanel) credentialSecretPanel.hidden = false;
@@ -3286,10 +3439,24 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         const expiresInput = document.getElementById('credential-expires');
         let expiresAt = '';
         if (expiresInput && expiresInput.value) expiresAt = new Date(expiresInput.value).toISOString();
+        const request = { name: document.getElementById('credential-name').value, role: document.getElementById('credential-role').value, bucket_patterns: csvValues(document.getElementById('credential-buckets').value), prefix_patterns: csvValues(document.getElementById('credential-prefixes').value), enabled: document.getElementById('credential-enabled').checked, expires_at: expiresAt };
+        if (editingCredential) {
+          // Permissions have no field; the stored ones are sent back unchanged.
+          request.permissions = editingCredential.permissions || [];
+          setNotice(credentialStatus, '', 'Saving key…');
+          try {
+            const response = await fetch('/admin/api/access-credentials/' + encodeURIComponent(editingCredential.id), { method: 'PUT', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(request) });
+            editingCredential = await readProblem(response, 'Could not save key');
+            setNotice(credentialStatus, 'success', 'Key saved.');
+            reloadOnClose(credentialDialog);
+          } catch (error) { setNotice(credentialStatus, 'error', error.message || 'Could not save key'); }
+          return;
+        }
         setNotice(credentialStatus, '', 'Creating key…');
         try {
-          const response = await fetch('/admin/api/access-credentials', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify({ name: document.getElementById('credential-name').value, role: document.getElementById('credential-role').value, bucket_patterns: csvValues(document.getElementById('credential-buckets').value), prefix_patterns: csvValues(document.getElementById('credential-prefixes').value), enabled: document.getElementById('credential-enabled').checked, expires_at: expiresAt }) });
+          const response = await fetch('/admin/api/access-credentials', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(request) });
           revealCredential(await readProblem(response, 'Could not create key'), false);
+          reloadOnClose(credentialDialog);
         } catch (error) { setNotice(credentialStatus, 'error', error.message || 'Could not create key'); }
       });
       document.querySelectorAll('[data-rotate-credential]').forEach((rotateButton) => rotateButton.addEventListener('click', async () => {
@@ -3297,8 +3464,10 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         try {
           const response = await fetch('/admin/api/access-credentials/' + encodeURIComponent(rotateButton.dataset.rotateCredential) + '/rotate', { method: 'POST', headers: { Accept: 'application/json' }, credentials: 'same-origin' });
           const payload = await readProblem(response, 'Could not rotate key');
+          setCredentialMode(null);
           if (credentialDialog && typeof credentialDialog.showModal === 'function' && !credentialDialog.open) credentialDialog.showModal();
           revealCredential(payload, true);
+          reloadOnClose(credentialDialog);
         } catch (error) { window.alert(error.message || 'Could not rotate key'); }
       }));
       const credentialCopy = document.getElementById('credential-copy');
@@ -3339,27 +3508,433 @@ var indexTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
         } catch (error) { setNotice(repairStatus, 'error', error.message || 'Could not create repair scan'); }
       });
 
-      const placementForm = document.getElementById('placement-form');
-      const placementStatus = document.getElementById('placement-status');
-      const placementResults = document.getElementById('placement-results');
-      if (placementForm) placementForm.addEventListener('submit', async (event) => {
+      const simulationForm = document.getElementById('placement-form');
+      const simulationStatus = document.getElementById('placement-status');
+      const simulationResults = document.getElementById('placement-results');
+      if (simulationForm) simulationForm.addEventListener('submit', async (event) => {
         event.preventDefault();
-        setNotice(placementStatus, '', 'Calculating placement…');
+        setNotice(simulationStatus, '', 'Calculating placement…');
         const params = new URLSearchParams({ bucket: document.getElementById('placement-bucket').value, size: document.getElementById('placement-size').value });
         try {
           const response = await fetch('/admin/api/placement-plan?' + params.toString(), { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
           const payload = await readProblem(response, 'Placement simulation failed');
-          if (placementResults) {
-            placementResults.textContent = '';
+          if (simulationResults) {
+            simulationResults.textContent = '';
             const table = document.createElement('table'); table.className = 'table';
             const head = document.createElement('thead'); head.innerHTML = '<tr><th>Provider</th><th>Eligible</th><th>Remaining</th><th>Projected / month</th></tr>'; table.appendChild(head);
             const body = document.createElement('tbody');
             (payload.providers || []).forEach((provider) => { const row = document.createElement('tr'); [provider.provider_name + (provider.recommended ? ' · recommended' : ''), provider.eligible ? 'yes' : provider.reason, humanBytes(provider.remaining_bytes), '$' + Number(provider.projected_monthly_cost || 0).toFixed(2)].forEach((value) => { const cell = document.createElement('td'); cell.textContent = value; row.appendChild(cell); }); body.appendChild(row); });
-            table.appendChild(body); placementResults.appendChild(table);
+            table.appendChild(body); simulationResults.appendChild(table);
           }
-          setNotice(placementStatus, 'success', 'Placement simulation complete. No data was written.' + (payload.note ? ' Note: ' + payload.note + '.' : ''));
-        } catch (error) { setNotice(placementStatus, 'error', error.message || 'Placement simulation failed'); }
+          setNotice(simulationStatus, 'success', 'Placement simulation complete. No data was written.' + (payload.note ? ' Note: ' + payload.note + '.' : ''));
+        } catch (error) { setNotice(simulationStatus, 'error', error.message || 'Placement simulation failed'); }
       });
+
+      // Forms marked data-confirm ask before they submit.
+      document.querySelectorAll('form[data-confirm]').forEach((confirmForm) => confirmForm.addEventListener('submit', (event) => {
+        if (!window.confirm(confirmForm.dataset.confirm)) event.preventDefault();
+      }));
+      const jsonHeaders = { Accept: 'application/json', 'Content-Type': 'application/json' };
+      const fetchJSON = async (url, options, fallback) => readProblem(await fetch(url, Object.assign({ headers: { Accept: 'application/json' }, credentials: 'same-origin' }, options || {})), fallback);
+      const openModal = (dialog) => { if (dialog && !dialog.open) dialog.showModal(); };
+      // A dialog that changed a listed record reloads the page when it closes.
+      const reloadOnClose = (dialog) => { if (dialog) dialog.dataset.reloadOnClose = 'true'; };
+      document.querySelectorAll('dialog.admin-dialog').forEach((dialog) => dialog.addEventListener('close', () => {
+        if (dialog.dataset.reloadOnClose === 'true') window.location.reload();
+      }));
+      const fillList = (list, items) => {
+        list.textContent = '';
+        items.forEach((item) => { const entry = document.createElement('li'); entry.textContent = item; list.appendChild(entry); });
+      };
+
+      // Providers: Edit loads the stored account; secrets are never sent back.
+      const providerDialog = document.getElementById('provider-dialog');
+      const providerExtra = document.getElementById('provider-extra');
+      const providerIDHint = document.getElementById('provider-id-hint');
+      const providerAdvanced = providerForm ? providerForm.querySelector('.provider-advanced') : null;
+      const providerSettingFields = { path: 'settings_path', cloud_name: 'settings_cloud_name', access: 'settings_vercel_access', store_id: 'settings_vercel_store_id', cost_per_gb_month: 'settings_cost_per_gb_month', max_object_size_bytes: 'settings_max_object_size_bytes', min_free_bytes: 'settings_min_free_bytes', quota_margin_bytes: 'settings_quota_margin_bytes', monthly_upload_quota_bytes: 'settings_monthly_upload_quota_bytes', quota_alert_threshold_percent: 'settings_quota_alert_threshold_percent' };
+      const presetForKind = { local: 'local', cloudinary: 'cloudinary', 'vercel-blob': 'vercel', 'azure-blob': 'azure' };
+      const existingProviderIDs = new Set(Array.from(document.querySelectorAll('[data-edit-provider]'), (button) => button.dataset.editProvider));
+      const editProvider = async (id) => {
+        let account;
+        try {
+          const accounts = await fetchJSON('/admin/api/providers', {}, 'Could not load providers');
+          account = (accounts || []).find((item) => item.ID === id);
+          if (!account) throw new Error('Provider ' + id + ' no longer exists. Reload the page.');
+        } catch (error) { window.alert(error.message || 'Could not load the provider'); return; }
+        openModal(providerDialog);
+        applyProviderPreset(presetForKind[account.Kind] || 'custom');
+        editingProviderID = id;
+        const set = (name, value) => { const field = providerForm.elements[name]; if (field) field.value = value === undefined || value === null ? '' : String(value); };
+        const settings = account.Settings || {};
+        set('kind', account.Kind); set('id', account.ID); set('name', account.Name); set('bucket', account.Bucket);
+        set('endpoint', account.Endpoint); set('region', account.Region); set('access_key', account.AccessKey); set('secret_key', '');
+        set('capacity_bytes', account.CapacityBytes); set('priority', account.Priority);
+        Object.entries(providerSettingFields).forEach(([key, name]) => set(name, settings[key]));
+        set('settings_extra', Object.keys(settings).filter((key) => !(key in providerSettingFields)).sort().map((key) => key + '=' + settings[key]).join('\n'));
+        providerForm.elements.enabled.checked = Boolean(account.Enabled);
+        if (providerEndpoint) providerEndpoint.required = false;
+        if (providerID) providerID.readOnly = true;
+        if (providerBack) providerBack.hidden = true;
+        if (providerAdvanced) providerAdvanced.open = true;
+        if (providerDialogTitle) providerDialogTitle.textContent = 'Edit provider ' + id;
+        if (providerDialogDescription) providerDialogDescription.textContent = 'Saving replaces the values shown here. Leave the secret empty to keep the stored one.';
+        if (providerName) providerName.focus();
+      };
+      document.querySelectorAll('[data-edit-provider]').forEach((button) => button.addEventListener('click', () => editProvider(button.dataset.editProvider)));
+      if (providerID) providerID.addEventListener('input', () => {
+        if (!providerIDHint || editingProviderID) return;
+        const id = providerID.value.trim();
+        providerIDHint.textContent = existingProviderIDs.has(id) ? 'Provider ' + id + ' already exists: saving replaces its fields with these. Use Edit in the providers table to load them first.' : '';
+      });
+
+      // Buckets: Edit loads the stored record; the server asks to confirm lost protection and refuses a stale form.
+      const bucketDialog = document.getElementById('bucket-dialog');
+      const bucketForm = document.getElementById('bucket-form');
+      const bucketDialogTitle = document.getElementById('bucket-dialog-title');
+      const bucketLosses = document.getElementById('bucket-losses');
+      const bucketLossesList = document.getElementById('bucket-losses-list');
+      const bucketConfirm = document.getElementById('bucket-confirm-losses');
+      const bucketStatus = document.getElementById('bucket-status');
+      const bucketSubmit = document.getElementById('bucket-submit');
+      const bucketLifecycleNote = document.getElementById('bucket-lifecycle-note');
+      const bucketTableStatus = document.getElementById('bucket-table-status');
+      let editingBucket = null;
+      const clearBucketConfirmation = () => {
+        if (bucketLosses) bucketLosses.hidden = true;
+        if (bucketConfirm) bucketConfirm.checked = false;
+      };
+      const fillBucket = (bucket) => {
+        const fields = bucketForm.elements;
+        const targets = fields.replication_provider_ids;
+        targets.disabled = false;
+        if (bucketLifecycleNote) { bucketLifecycleNote.hidden = true; bucketLifecycleNote.textContent = ''; }
+        fields.name.readOnly = Boolean(bucket);
+        fields.if_updated_at.value = bucket ? bucket.updated_at : '';
+        if (!bucket) return;
+        fields.name.value = bucket.name;
+        Array.from(targets.options).forEach((option) => { option.selected = (bucket.replication_provider_ids || []).includes(option.value); });
+        // A placement decides the targets; the form leaves them as they are.
+        if (bucket.placement) targets.disabled = true;
+        fields.versioning_enabled.checked = Boolean(bucket.versioning_enabled);
+        fields.trash_enabled.checked = Boolean(bucket.trash_enabled);
+        fields.trash_retention_days.value = bucket.trash_retention_days || 30;
+        fields.object_lock_enabled.checked = Boolean(bucket.object_lock_enabled);
+        fields.default_retention_mode.value = String(bucket.default_retention_mode || '').toUpperCase();
+        fields.default_retention_days.value = bucket.default_retention_days || 0;
+        const rules = bucket.lifecycle_rules || [];
+        const own = rules.find((rule) => rule.id === 'default-expiration');
+        fields.lifecycle_prefix.value = own ? own.prefix || '' : '';
+        fields.lifecycle_expire_days.value = own ? own.expire_after_days || 0 : 0;
+        const others = rules.length - (own ? 1 : 0);
+        if (bucketLifecycleNote && (others > 0 || bucket.placement)) {
+          const notes = [];
+          if (bucket.placement) notes.push('Replication targets come from the placement; change them with Placement.');
+          if (others > 0) notes.push(others + ' other lifecycle rule' + (others > 1 ? 's are' : ' is') + ' kept as they are; change them through the admin API or CLI.');
+          bucketLifecycleNote.textContent = notes.join(' ');
+          bucketLifecycleNote.hidden = false;
+        }
+      };
+      const setBucketMode = (bucket) => {
+        editingBucket = bucket;
+        if (!bucketForm) return;
+        bucketForm.reset();
+        clearBucketConfirmation();
+        if (bucketStatus) bucketStatus.hidden = true;
+        fillBucket(bucket);
+        if (bucketDialogTitle) bucketDialogTitle.textContent = bucket ? 'Edit bucket ' + bucket.name : 'Create bucket';
+      };
+      const editBucket = async (name) => {
+        let bucket;
+        try {
+          const buckets = await fetchJSON('/admin/api/buckets', {}, 'Could not load buckets');
+          bucket = (buckets || []).find((item) => item.name === name);
+          if (!bucket) throw new Error('Bucket ' + name + ' no longer exists. Reload the page.');
+        } catch (error) { setNotice(bucketTableStatus, 'error', error.message || 'Could not load the bucket'); return; }
+        setBucketMode(bucket);
+        openModal(bucketDialog);
+        bucketForm.elements.versioning_enabled.focus();
+      };
+      document.querySelectorAll('[data-edit-bucket]').forEach((button) => button.addEventListener('click', () => editBucket(button.dataset.editBucket)));
+      if (bucketForm) {
+        bucketForm.addEventListener('reset', () => window.setTimeout(() => { clearBucketConfirmation(); fillBucket(editingBucket); }));
+        bucketForm.addEventListener('input', (event) => { if (event.target !== bucketConfirm) clearBucketConfirmation(); });
+        bucketForm.addEventListener('submit', async (event) => {
+          event.preventDefault();
+          if (bucketSubmit) bucketSubmit.disabled = true;
+          setNotice(bucketStatus, '', 'Saving bucket…');
+          try {
+            const response = await fetch(bucketForm.action, { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, credentials: 'same-origin', body: new URLSearchParams(new FormData(bucketForm)) });
+            const raw = await response.text();
+            let payload = {};
+            try { payload = raw ? JSON.parse(raw) : {}; } catch (_) {}
+            if (response.ok) { window.location.assign('/admin'); return; }
+            if (payload.losses && payload.losses.length) {
+              fillList(bucketLossesList, payload.losses);
+              bucketLosses.hidden = false;
+              bucketStatus.hidden = true;
+              bucketConfirm.focus();
+              return;
+            }
+            throw new Error(payload.detail || raw || 'Could not save bucket');
+          } catch (error) {
+            setNotice(bucketStatus, 'error', error.message || 'Could not save bucket');
+          } finally {
+            if (bucketSubmit) bucketSubmit.disabled = false;
+          }
+        });
+      }
+      document.querySelectorAll('[data-delete-bucket]').forEach((button) => button.addEventListener('click', async () => {
+        const name = button.dataset.deleteBucket;
+        if (!window.confirm('Delete bucket ' + name + '? Only an empty bucket can be deleted.')) return;
+        button.disabled = true;
+        try {
+          await fetchJSON('/admin/api/buckets/' + encodeURIComponent(name), { method: 'DELETE' }, 'Could not delete the bucket');
+          window.location.reload();
+        } catch (error) {
+          setNotice(bucketTableStatus, 'error', error.message || 'Could not delete the bucket');
+          button.disabled = false;
+        }
+      }));
+
+      // Bucket placement: shards, weights, strategy and replica rules.
+      const placementDialog = document.getElementById('bucket-placement-dialog');
+      const placementForm = document.getElementById('bucket-placement-form');
+      const placementTitle = document.getElementById('bucket-placement-dialog-title');
+      const placementStrategy = document.getElementById('bucket-placement-strategy');
+      const placementRules = document.getElementById('bucket-placement-rules');
+      const placementAddRule = document.getElementById('bucket-placement-add-rule');
+      const placementReport = document.getElementById('bucket-placement-report');
+      const placementLosses = document.getElementById('bucket-placement-losses');
+      const placementLossesList = document.getElementById('bucket-placement-losses-list');
+      const placementConfirm = document.getElementById('bucket-placement-confirm');
+      const placementStatus = document.getElementById('bucket-placement-status');
+      const placementSave = document.getElementById('bucket-placement-save');
+      const placementRemove = document.getElementById('bucket-placement-remove');
+      const placementShardBoxes = Array.from(document.querySelectorAll('[data-placement-shard]'));
+      const placementProviderIDs = placementShardBoxes.map((box) => box.dataset.placementShard);
+      let placementBucket = '';
+      let loadedPlacement = null;
+      let loadedTargets = [];
+      let confirmedChange = '';
+      const placementPath = () => '/admin/api/buckets/' + encodeURIComponent(placementBucket) + '/placement';
+      const clearPlacementConfirmation = () => {
+        confirmedChange = '';
+        if (placementLosses) placementLosses.hidden = true;
+        if (placementConfirm) placementConfirm.checked = false;
+      };
+      const providerSelect = (text, selected) => {
+        const label = document.createElement('label');
+        label.append(text);
+        const select = document.createElement('select');
+        select.multiple = true;
+        select.size = Math.min(5, Math.max(2, placementProviderIDs.length));
+        placementProviderIDs.forEach((id) => {
+          const option = document.createElement('option');
+          option.value = id;
+          option.textContent = id;
+          option.selected = (selected || []).includes(id);
+          select.appendChild(option);
+        });
+        label.appendChild(select);
+        return [label, select];
+      };
+      const addPlacementRule = (rule) => {
+        const row = document.createElement('div');
+        row.className = 'placement-rule';
+        const [fromLabel] = providerSelect('Objects of shards (none selected: all shards)', rule && rule.from);
+        const [toLabel] = providerSelect('Copy to', rule && rule.to);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'btn secondary compact';
+        remove.textContent = 'Remove rule';
+        remove.addEventListener('click', () => { row.remove(); clearPlacementConfirmation(); });
+        row.append(fromLabel, toLabel, remove);
+        placementRules.appendChild(row);
+      };
+      const selectedValues = (select) => Array.from(select.selectedOptions, (option) => option.value);
+      const readPlacement = () => ({
+        strategy: placementStrategy.value,
+        shards: placementShardBoxes.filter((box) => box.checked).map((box) => ({ provider: box.dataset.placementShard, weight: Number(document.querySelector('[data-placement-weight="' + CSS.escape(box.dataset.placementShard) + '"]').value || 1) })),
+        replicas: Array.from(placementRules.querySelectorAll('.placement-rule'), (row) => {
+          const [from, to] = row.querySelectorAll('select');
+          return { from: selectedValues(from), to: selectedValues(to) };
+        }).filter((rule) => rule.from.length || rule.to.length),
+      });
+      const renderPlacementReport = (report) => {
+        placementReport.textContent = '';
+        const copies = report.copies || [];
+        const warnings = report.warnings || [];
+        placementReport.hidden = copies.length === 0 && warnings.length === 0;
+        if (copies.length) {
+          const heading = document.createElement('strong');
+          heading.textContent = 'Stored placement';
+          const list = document.createElement('ul');
+          fillList(list, copies.map((copy) => copy.shard + ' (weight ' + copy.weight + '): ' + copy.copies + ' cop' + (copy.copies === 1 ? 'y' : 'ies') + (copy.replicas.length ? ', replicas on ' + copy.replicas.join(', ') : ', no replica')));
+          placementReport.append(heading, list);
+        }
+        if (warnings.length) {
+          const notice = document.createElement('div');
+          notice.className = 'notice';
+          const list = document.createElement('ul');
+          fillList(list, warnings);
+          notice.append('Warnings:', list);
+          placementReport.appendChild(notice);
+        }
+      };
+      const fillPlacement = (report) => {
+        loadedPlacement = report.placement || null;
+        loadedTargets = report.replication_provider_ids || [];
+        const placement = loadedPlacement || { strategy: 'rendezvous', shards: [], replicas: [] };
+        placementStrategy.value = placement.strategy || 'rendezvous';
+        placementShardBoxes.forEach((box) => {
+          const shard = (placement.shards || []).find((item) => item.provider === box.dataset.placementShard);
+          box.checked = Boolean(shard);
+          document.querySelector('[data-placement-weight="' + CSS.escape(box.dataset.placementShard) + '"]').value = shard ? shard.weight : 1;
+        });
+        placementRules.textContent = '';
+        (placement.replicas || []).forEach(addPlacementRule);
+        // Without a placement, the replication targets apply to every object.
+        if (!loadedPlacement && loadedTargets.length) addPlacementRule({ to: loadedTargets });
+        placementRemove.hidden = !loadedPlacement;
+        renderPlacementReport(report);
+        clearPlacementConfirmation();
+      };
+      const openPlacement = async (bucket) => {
+        placementBucket = bucket;
+        if (placementTitle) placementTitle.textContent = 'Placement of ' + bucket;
+        placementReport.hidden = true;
+        placementRules.textContent = '';
+        setNotice(placementStatus, '', 'Loading placement…');
+        openModal(placementDialog);
+        try {
+          fillPlacement(await fetchJSON(placementPath(), {}, 'Could not load the placement'));
+          placementStatus.hidden = true;
+          if (!loadedPlacement) setNotice(placementStatus, '', 'This bucket has no placement: new objects may go to any enabled provider. Select shards to restrict them.');
+        } catch (error) { setNotice(placementStatus, 'error', error.message || 'Could not load the placement'); }
+      };
+      const applyPlacement = async (next) => {
+        const change = JSON.stringify(next);
+        placementSave.disabled = true;
+        placementRemove.disabled = true;
+        try {
+          if (!(placementConfirm.checked && confirmedChange === change)) {
+            setNotice(placementStatus, '', 'Checking what this change removes…');
+            const plan = await fetchJSON(placementPath(), { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ placement: next, dry_run: true }) }, 'Could not check the placement');
+            if (plan.losses && plan.losses.length) {
+              fillList(placementLossesList, plan.losses);
+              placementLosses.hidden = false;
+              placementConfirm.checked = false;
+              confirmedChange = change;
+              setNotice(placementStatus, '', 'Confirm the change above, then press ' + (next ? 'Save placement' : 'Remove placement') + ' again.');
+              placementConfirm.focus();
+              return;
+            }
+          }
+          const report = await fetchJSON(placementPath(), { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ placement: next, expected: loadedPlacement, expected_replication_provider_ids: loadedTargets }) }, 'Could not save the placement');
+          fillPlacement(report);
+          reloadOnClose(placementDialog);
+          setNotice(placementStatus, 'success', next ? 'Placement saved. New writes follow it; existing objects stay where they are until migrated.' : 'Placement removed. The replication targets are kept.');
+        } catch (error) {
+          const message = error.message || 'Could not save the placement';
+          setNotice(placementStatus, 'error', /changed/.test(message) ? message + '. Close and reopen the dialog to load the current placement.' : message);
+        } finally {
+          placementSave.disabled = false;
+          placementRemove.disabled = false;
+        }
+      };
+      document.querySelectorAll('[data-placement-bucket]').forEach((button) => button.addEventListener('click', () => openPlacement(button.dataset.placementBucket)));
+      if (placementForm) {
+        placementForm.addEventListener('input', (event) => { if (event.target !== placementConfirm) clearPlacementConfirmation(); });
+        placementForm.addEventListener('submit', (event) => { event.preventDefault(); applyPlacement(readPlacement()); });
+        placementAddRule.addEventListener('click', () => { addPlacementRule(null); clearPlacementConfirmation(); });
+        placementRemove.addEventListener('click', () => applyPlacement(null));
+      }
+
+      // Hooks: Edit loads the stored hook; stored headers are kept unless new ones are entered.
+      const hookDialog = document.getElementById('hook-dialog');
+      const hookForm = document.getElementById('hook-form');
+      const hookDialogTitle = document.getElementById('hook-dialog-title');
+      const hookHeaderNote = document.getElementById('hook-header-note');
+      let editingHook = null;
+      const fillHook = (hook) => {
+        const fields = hookForm.elements;
+        fields.id.readOnly = Boolean(hook);
+        if (hookHeaderNote) { hookHeaderNote.hidden = !hook; hookHeaderNote.textContent = ''; }
+        if (!hook) return;
+        fields.id.value = hook.id;
+        fields.name.value = hook.name || '';
+        fields.url.value = hook.url || '';
+        fields.method.value = hook.method || 'POST';
+        Array.from(hookForm.querySelectorAll('input[name="events"]')).forEach((box) => { box.checked = (hook.events || []).includes(box.value); });
+        fields.enabled.checked = Boolean(hook.enabled);
+        if (hookHeaderNote) hookHeaderNote.textContent = (hook.header_names && hook.header_names.length ? 'Stored: ' + hook.header_names.join(', ') + '. ' : '') + 'Leave empty to keep the stored headers; entering any header replaces them all.';
+      };
+      const setHookMode = (hook) => {
+        editingHook = hook;
+        if (!hookForm) return;
+        hookForm.reset();
+        fillHook(hook);
+        if (hookDialogTitle) hookDialogTitle.textContent = hook ? 'Edit hook ' + hook.id : 'Add HTTP hook';
+      };
+      if (hookForm) hookForm.addEventListener('reset', () => window.setTimeout(() => fillHook(editingHook)));
+      document.querySelectorAll('[data-edit-hook]').forEach((button) => button.addEventListener('click', async () => {
+        try {
+          const hooks = await fetchJSON('/admin/api/hooks', {}, 'Could not load hooks');
+          const hook = (hooks || []).find((item) => item.id === button.dataset.editHook);
+          if (!hook) throw new Error('Hook ' + button.dataset.editHook + ' no longer exists. Reload the page.');
+          setHookMode(hook);
+          openModal(hookDialog);
+          hookForm.elements.name.focus();
+        } catch (error) { window.alert(error.message || 'Could not load the hook'); }
+      }));
+
+      // Access credentials: edit scope, expiry and status; delete.
+      const credentialDialogTitle = document.getElementById('credential-dialog-title');
+      const credentialDialogDescription = document.getElementById('credential-dialog-description');
+      const credentialSubmit = document.getElementById('credential-submit');
+      const credentialField = (id) => document.getElementById(id);
+      const localDateTime = (value) => {
+        const date = new Date(value || '');
+        if (!value || Number.isNaN(date.getTime()) || date.getUTCFullYear() <= 1) return '';
+        const pad = (number) => String(number).padStart(2, '0');
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + 'T' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+      };
+      const setCredentialMode = (credential) => {
+        editingCredential = credential;
+        if (credentialForm) credentialForm.reset();
+        if (credentialStatus) credentialStatus.hidden = true;
+        if (credentialSecretPanel) credentialSecretPanel.hidden = true;
+        if (credentialSecret) credentialSecret.value = '';
+        if (credentialDialogTitle) credentialDialogTitle.textContent = credential ? 'Edit scoped S3 key ' + credential.name : 'Create scoped S3 key';
+        if (credentialDialogDescription) credentialDialogDescription.textContent = credential ? 'Changes apply to the next request signed with this key. The secret stays the same; use Rotate to replace it.' : 'The secret is displayed once. Store it in your secret manager before closing.';
+        if (credentialSubmit) credentialSubmit.textContent = credential ? 'Save changes' : 'Create key';
+        if (!credential) return;
+        credentialField('credential-name').value = credential.name;
+        credentialField('credential-role').value = credential.role;
+        credentialField('credential-buckets').value = (credential.bucket_patterns || []).join(', ');
+        credentialField('credential-prefixes').value = (credential.prefix_patterns || []).join(', ');
+        credentialField('credential-expires').value = localDateTime(credential.expires_at);
+        credentialField('credential-enabled').checked = Boolean(credential.enabled);
+      };
+      document.querySelectorAll('[data-edit-credential]').forEach((button) => button.addEventListener('click', async () => {
+        try {
+          const credentials = await fetchJSON('/admin/api/access-credentials', {}, 'Could not load keys');
+          const credential = (credentials || []).find((item) => item.id === button.dataset.editCredential);
+          if (!credential) throw new Error('This key no longer exists. Reload the page.');
+          setCredentialMode(credential);
+          openModal(credentialDialog);
+          credentialField('credential-name').focus();
+        } catch (error) { window.alert(error.message || 'Could not load the key'); }
+      }));
+      document.querySelectorAll('[data-delete-credential]').forEach((button) => button.addEventListener('click', async () => {
+        if (!window.confirm('Delete key ' + button.dataset.credentialName + '? Clients using it are refused immediately.')) return;
+        button.disabled = true;
+        try {
+          await fetchJSON('/admin/api/access-credentials/' + encodeURIComponent(button.dataset.deleteCredential), { method: 'DELETE' }, 'Could not delete the key');
+          window.location.reload();
+        } catch (error) { button.disabled = false; window.alert(error.message || 'Could not delete the key'); }
+      }));
 
       const form = document.getElementById('admin-upload-form');
       const status = document.getElementById('upload-status');

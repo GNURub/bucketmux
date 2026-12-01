@@ -45,9 +45,10 @@ func TestBucketFormKeepsTheLifecycleRulesItDoesNotShow(t *testing.T) {
 		t.Fatalf("after the form: versioning=%v rules=%+v, want the stored rules kept", got.VersioningEnabled, got.LifecycleRules)
 	}
 
-	// The rule of the form is added, or replaces the one it added before.
+	// The rule of the form is added, or replaces the one it added before. Both
+	// expire objects, which the user confirms.
 	for _, days := range []string{"30", "60"} {
-		if response := postBucketForm(t, api.handler, url.Values{"name": {"formed"}, "lifecycle_expire_days": {days}}); response.Code != http.StatusSeeOther {
+		if response := postBucketForm(t, api.handler, url.Values{"name": {"formed"}, "lifecycle_expire_days": {days}, "versioning_enabled": {"on"}, "confirm_losses": {"on"}}); response.Code != http.StatusSeeOther {
 			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 		}
 	}
@@ -56,7 +57,7 @@ func TestBucketFormKeepsTheLifecycleRulesItDoesNotShow(t *testing.T) {
 		t.Fatalf("rules=%+v, want %+v", got, want)
 	}
 
-	if response := postBucketForm(t, api.handler, url.Values{"name": {"brand-new"}, "lifecycle_expire_days": {"5"}}); response.Code != http.StatusSeeOther {
+	if response := postBucketForm(t, api.handler, url.Values{"name": {"brand-new"}, "lifecycle_expire_days": {"5"}, "confirm_losses": {"on"}}); response.Code != http.StatusSeeOther {
 		t.Fatalf("create: status=%d body=%s", response.Code, response.Body.String())
 	}
 	if created, err := api.handler.svc.Store.GetBucket(t.Context(), "brand-new"); err != nil || len(created.LifecycleRules) != 1 {
